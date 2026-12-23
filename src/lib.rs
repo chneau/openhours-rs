@@ -1,11 +1,14 @@
-use chrono::{Datelike, DateTime, Duration, NaiveDateTime, Offset, TimeZone, Timelike, Weekday};
+use chrono::{
+    Datelike, DateTime, Days, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike,
+    Weekday,
+};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::cell::RefCell;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const MINUTES_PER_WEEK: usize = 7 * 24 * 60; // 10,080
@@ -17,8 +20,26 @@ const OPEN_FLAG: u16 = 0x8000;
 /// The largest possible value is `(MINUTES_PER_WEEK - 1) + (MINUTES_PER_WEEK - 1) < 2^15`.
 const CHANGE_MASK: u16 = 0x7fff;
 
-static INTERN_POOL: LazyLock<RwLock<FxHashMap<String, Arc<OpenHours>>>> =
+/// A raw `Arc<OpenHours>` pointer owned by the intern pool. The pool never removes or
+/// drops entries, so each pointer keeps its allocation alive for the process lifetime and
+/// can be safely shared with the lock-free lookup caches.
+#[derive(Clone, Copy)]
+struct Interned(*const OpenHours);
+
+// SAFETY: `OpenHours` is immutable after construction (the lazy `succ` table is
+// synchronized internally) and each `Interned` owns one strong reference.
+unsafe impl Send for Interned {}
+unsafe impl Sync for Interned {}
+
+static INTERN_POOL: LazyLock<RwLock<FxHashMap<String, Interned>>> =
     LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+/// Direct-mapped single-entry L1 lookup cache (stores pool-owned pointers).
+static L1_CACHE: AtomicPtr<OpenHours> = AtomicPtr::new(std::ptr::null_mut());
+const L2_SETS: usize = 128;
+/// Small 2-way set-associative L2 cache in front of the global pool map.
+static L2_CACHE: [AtomicPtr<OpenHours>; L2_SETS * 2] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
 
 static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
     let mut bm = [!0u64; BITMASK_WORDS];
@@ -49,16 +70,6 @@ static EMPTY: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
         }),
     })
 });
-
-thread_local! {
-    /// Most recent intern-pool result for the calling thread. The cached `Arc`'s own
-    /// `raw` allocation is both the value and the identity key, so the hit path needs
-    /// no content hash — a length check plus a slice comparison fully guards it.
-    static LAST: RefCell<Option<Arc<OpenHours>>> = const { RefCell::new(None) };
-    /// Content-keyed memo of the last JSON string decoded on this thread. It is keyed by
-    /// content (never pointer identity), so a reused buffer with different bytes misses.
-    static LAST_JSON: RefCell<Option<(Box<str>, Arc<OpenHoursInner>)>> = const { RefCell::new(None) };
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TimeWindow {
@@ -115,53 +126,52 @@ impl OpenHours {
     /// Parses an OSM opening_hours expression with global lock-free caching.
     #[inline(always)]
     pub fn parse(expression: &str) -> Arc<Self> {
-        let trimmed = Self::trim_ascii_str(expression);
-        if trimmed.is_empty() {
+        if expression.is_empty() {
             return Arc::clone(&EMPTY);
         }
-        if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
+        if expression.len() == 4 && expression.eq_ignore_ascii_case("24/7") {
             return Arc::clone(&ALWAYS_OPEN);
         }
-
-        // 1. Single thread-local cache: the cached `Arc`'s own `raw` slice is the key, so
-        //    the hit path is a length check plus one comparison — no rehashing required.
-        let hit = LAST.with(|c| {
-            let c = c.borrow();
-            if let Some(cached) = c.as_ref() {
-                if cached.raw.len() == trimmed.len() && &*cached.raw == trimmed {
-                    return Some(Arc::clone(cached));
-                }
-            }
-            None
-        });
-        if let Some(cached) = hit {
-            return cached;
+        if let Some(ptr) = Self::cached_ptr(expression) {
+            return unsafe { Self::arc_from_interned(ptr) };
         }
 
-        // 2. Global intern pool lookup
+        let trimmed = Self::trim_ascii_str(expression);
+        if trimmed.len() != expression.len() {
+            if trimmed.is_empty() {
+                return Arc::clone(&EMPTY);
+            }
+            if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
+                return Arc::clone(&ALWAYS_OPEN);
+            }
+            if let Some(ptr) = Self::cached_ptr(trimmed) {
+                return unsafe { Self::arc_from_interned(ptr) };
+            }
+        }
+
         {
             let pool = INTERN_POOL.read();
-            if let Some(cached) = pool.get(trimmed) {
-                let arc = Arc::clone(cached);
-                Self::remember(&arc);
-                return arc;
+            if let Some(entry) = pool.get(trimmed) {
+                let ptr = entry.0;
+                drop(pool);
+                Self::remember(trimmed, ptr);
+                return unsafe { Self::arc_from_interned(ptr) };
             }
         }
 
-        // 3. Parse and insert
         let parsed = Arc::new(Self::parse_uncached(trimmed));
-        let mut pool = INTERN_POOL.write();
-        pool.insert(trimmed.to_string(), Arc::clone(&parsed));
-        Self::remember(&parsed);
-        parsed
-    }
-
-    /// Records `arc` as the calling thread's most recent intern-pool result.
-    #[inline]
-    fn remember(arc: &Arc<Self>) {
-        LAST.with(|c| {
-            *c.borrow_mut() = Some(Arc::clone(arc));
-        });
+        let ptr = {
+            let mut pool = INTERN_POOL.write();
+            if let Some(entry) = pool.get(trimmed) {
+                entry.0
+            } else {
+                let raw = Arc::into_raw(parsed);
+                pool.insert(trimmed.to_string(), Interned(raw));
+                raw
+            }
+        };
+        Self::remember(trimmed, ptr);
+        unsafe { Self::arc_from_interned(ptr) }
     }
 
     /// Like [`parse`](Self::parse), but returns an owned [`OpenHours`] that shares the
@@ -170,68 +180,197 @@ impl OpenHours {
     /// the `Deserialize` fast path.
     #[inline]
     pub fn parse_owned(expression: &str) -> Self {
-        let trimmed = Self::trim_ascii_str(expression);
-        if trimmed.is_empty() {
+        if expression.is_empty() {
             return OpenHours {
                 inner: Arc::clone(&EMPTY.inner),
             };
         }
-        if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
+        if expression.len() == 4 && expression.eq_ignore_ascii_case("24/7") {
             return OpenHours {
                 inner: Arc::clone(&ALWAYS_OPEN.inner),
             };
         }
+        if let Some(ptr) = Self::cached_ptr(expression) {
+            return OpenHours {
+                inner: unsafe { Arc::clone(&(*ptr).inner) },
+            };
+        }
 
-        let hit = LAST.with(|c| {
-            let c = c.borrow();
-            if let Some(cached) = c.as_ref() {
-                if cached.raw.len() == trimmed.len() && &*cached.raw == trimmed {
-                    return Some(Arc::clone(&cached.inner));
-                }
+        let trimmed = Self::trim_ascii_str(expression);
+        if trimmed.len() != expression.len() {
+            if trimmed.is_empty() {
+                return OpenHours {
+                    inner: Arc::clone(&EMPTY.inner),
+                };
             }
-            None
-        });
-        if let Some(inner) = hit {
-            return OpenHours { inner };
+            if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
+                return OpenHours {
+                    inner: Arc::clone(&ALWAYS_OPEN.inner),
+                };
+            }
+            if let Some(ptr) = Self::cached_ptr(trimmed) {
+                return OpenHours {
+                    inner: unsafe { Arc::clone(&(*ptr).inner) },
+                };
+            }
         }
 
         {
             let pool = INTERN_POOL.read();
-            if let Some(cached) = pool.get(trimmed) {
-                let inner = Arc::clone(&cached.inner);
-                Self::remember(cached);
-                return OpenHours { inner };
+            if let Some(entry) = pool.get(trimmed) {
+                let ptr = entry.0;
+                drop(pool);
+                Self::remember(trimmed, ptr);
+                return OpenHours {
+                    inner: unsafe { Arc::clone(&(*ptr).inner) },
+                };
             }
         }
 
         let parsed = Arc::new(Self::parse_uncached(trimmed));
-        let inner = Arc::clone(&parsed.inner);
-        let mut pool = INTERN_POOL.write();
-        pool.insert(trimmed.to_string(), Arc::clone(&parsed));
-        drop(pool);
-        Self::remember(&parsed);
-        OpenHours { inner }
+        let ptr = {
+            let mut pool = INTERN_POOL.write();
+            if let Some(entry) = pool.get(trimmed) {
+                entry.0
+            } else {
+                let raw = Arc::into_raw(parsed);
+                pool.insert(trimmed.to_string(), Interned(raw));
+                raw
+            }
+        };
+        Self::remember(trimmed, ptr);
+        OpenHours {
+            inner: unsafe { Arc::clone(&(*ptr).inner) },
+        }
     }
 
-    /// Decodes a JSON string payload into an owned [`OpenHours`], consulting a
-    /// thread-local content memo first. The memo is content-keyed, so it is sound for
-    /// reused buffers; on a hit it returns with a single inner-`Arc` clone.
-    #[inline]
-    fn from_json_payload(value: &str) -> Self {
-        if let Some(inner) = LAST_JSON.with(|c| {
-            let c = c.borrow();
-            match c.as_ref() {
-                Some((s, inner)) if &**s == value => Some(Arc::clone(inner)),
-                _ => None,
+    /// Reconstructs an owned `Arc<OpenHours>` from a pool-owned pointer. The intern pool
+    /// keeps its strong reference alive forever, so incrementing and adopting one more
+    /// reference is sound.
+    #[inline(always)]
+    unsafe fn arc_from_interned(ptr: *const OpenHours) -> Arc<OpenHours> {
+        unsafe { Arc::increment_strong_count(ptr) };
+        unsafe { Arc::from_raw(ptr) }
+    }
+
+    /// Looks up `trimmed` in the lock-free L1/L2 pointer caches.
+    #[inline(always)]
+    fn cached_ptr(trimmed: &str) -> Option<*const OpenHours> {
+        let target = trimmed.as_bytes();
+        let p = L1_CACHE.load(Ordering::Acquire);
+        if !p.is_null() {
+            let oh = unsafe { &*p };
+            if Self::bytes_eq(oh.raw.as_bytes(), target) {
+                return Some(p);
             }
-        }) {
-            return OpenHours { inner };
         }
-        let oh = Self::parse_owned(value);
-        LAST_JSON.with(|c| {
-            *c.borrow_mut() = Some((Box::from(value), Arc::clone(&oh.inner)));
-        });
-        oh
+        let h = Self::cache_hash(target);
+        let base = (h & (L2_SETS - 1)) * 2;
+        for slot in 0..2 {
+            let p = L2_CACHE[base + slot].load(Ordering::Acquire);
+            if !p.is_null() {
+                let oh = unsafe { &*p };
+                if Self::bytes_eq(oh.raw.as_bytes(), target) {
+                    L1_CACHE.store(p, Ordering::Release);
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Records a pool-owned pointer in the L1 and L2 caches.
+    #[inline]
+    fn remember(trimmed: &str, ptr: *const OpenHours) {
+        L1_CACHE.store(ptr.cast_mut(), Ordering::Release);
+        let h = Self::cache_hash(trimmed.as_bytes());
+        let base = (h & (L2_SETS - 1)) * 2;
+        let old = L2_CACHE[base].swap(ptr.cast_mut(), Ordering::AcqRel);
+        if !old.is_null() && old != ptr.cast_mut() {
+            L2_CACHE[base + 1].store(old, Ordering::Release);
+        }
+    }
+
+    /// Cheap sampled fingerprint for the L2 index. Collisions are harmless (the full
+    /// bytes are always compared before a hit is accepted).
+    #[inline(always)]
+    fn cache_hash(bytes: &[u8]) -> usize {
+        let n = bytes.len();
+        let mut h = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if n >= 8 {
+            let p = bytes.as_ptr();
+            unsafe {
+                h ^= Self::load_u64(p);
+                h ^= Self::load_u64(p.add(n - 8)).rotate_left(29);
+                if n >= 16 {
+                    h ^= Self::load_u64(p.add((n >> 1) - 4)).rotate_left(47);
+                }
+            }
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 33;
+        } else {
+            for &b in bytes {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= h >> 33;
+        }
+        h as usize
+    }
+
+    /// Inline chunked byte equality (avoids a libc `bcmp` call on the cache-hit path).
+    #[inline(always)]
+    fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+        let n = a.len();
+        if n != b.len() {
+            return false;
+        }
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        unsafe {
+            if n >= 16 {
+                if Self::load_u128(ap) != Self::load_u128(bp) {
+                    return false;
+                }
+                if n > 16 {
+                    let mut i = 16;
+                    while i + 16 <= n {
+                        if Self::load_u128(ap.add(i)) != Self::load_u128(bp.add(i)) {
+                            return false;
+                        }
+                        i += 16;
+                    }
+                    if i < n {
+                        let tail = n - 16;
+                        if Self::load_u128(ap.add(tail)) != Self::load_u128(bp.add(tail)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            } else if n >= 8 {
+                Self::load_u64(ap) == Self::load_u64(bp)
+                    && Self::load_u64(ap.add(n - 8)) == Self::load_u64(bp.add(n - 8))
+            } else {
+                let mut i = 0;
+                while i < n {
+                    if *ap.add(i) != *bp.add(i) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_u128(ptr: *const u8) -> u128 {
+        unsafe { (ptr as *const u128).read_unaligned() }
+    }
+
+    #[inline(always)]
+    unsafe fn load_u64(ptr: *const u8) -> u64 {
+        unsafe { (ptr as *const u64).read_unaligned() }
     }
 
     /// Returns the raw OSM expression.
@@ -267,8 +406,7 @@ impl OpenHours {
     /// so no separate empty / always-open branch is required.
     #[inline(always)]
     pub fn is_open<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> bool {
-        let local_secs = (dt.timestamp() + dt.offset().fix().local_minus_utc() as i64) as u64;
-        let week_min = ((local_secs / 60 + 4320) % (MINUTES_PER_WEEK as u64)) as usize;
+        let (week_min, _) = Self::week_minute_and_sub_seconds(dt);
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
         unsafe { (*self.bitmask.get_unchecked(word) & mask) != 0 }
@@ -299,11 +437,12 @@ impl OpenHours {
             return Some(Duration::zero());
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::get_week_minute_and_sub(from);
+        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(from);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         if e & OPEN_FLAG != 0 {
             return Some(Duration::zero());
         }
+        let sub_nanos = from.timestamp_subsec_nanos() as i64;
         Some(Self::duration_minus_sub((e & CHANGE_MASK) as usize, sub_seconds, sub_nanos))
     }
 
@@ -314,96 +453,113 @@ impl OpenHours {
         from: &DateTime<Tz>,
         required: Duration,
     ) -> Option<Duration> {
+        let (diff_min, sub_seconds, sub_nanos) =
+            self.wait_minutes_for_duration(from, required)?;
+        if diff_min == 0 {
+            Some(Duration::zero())
+        } else {
+            Some(Self::duration_minus_sub(diff_min, sub_seconds, sub_nanos))
+        }
+    }
+
+    /// Shared duration search: returns `(wait_minutes, sub_seconds, sub_nanos)`, where
+    /// `wait_minutes == 0` means "start now". Pure function of the successor table.
+    #[inline(always)]
+    fn wait_minutes_for_duration<Tz: TimeZone>(
+        &self,
+        from: &DateTime<Tz>,
+        required: Duration,
+    ) -> Option<(usize, i64, i64)> {
         if self.windows.is_empty() {
             return None;
         }
-        let req_nanos = required.num_nanoseconds().unwrap_or(0);
+        let req_secs = required.num_seconds();
+        let req_nanos = req_secs
+            .checked_mul(1_000_000_000)
+            .and_then(|n| n.checked_add(required.subsec_nanos() as i64))
+            .unwrap_or(0);
         if req_nanos <= 0 {
-            return Some(Duration::zero());
+            return Some((0, 0, 0));
         }
-        let req_minutes = ((required.num_seconds() + 59) / 60) as usize;
+        let req_minutes = ((req_secs + 59) / 60) as usize;
         if req_minutes > MINUTES_PER_WEEK {
             return None;
         }
         if self.is_always_open() {
-            return Some(Duration::zero());
+            return Some((0, 0, 0));
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::get_week_minute_and_sub(from);
+        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(from);
+        let sub_nanos = from.timestamp_subsec_nanos() as i64;
         let sub_dur_nanos = sub_seconds * 1_000_000_000 + sub_nanos;
-
-        // Successor-table fast path: for a minute `t`, `succ[t]` already holds the
-        // open flag and the distance to the next state change. This resolves the two
-        // common cases without the lower-bound search: (a) already open with enough
-        // time left in the current window, and (b) closed with the very next window
-        // long enough — the next window's length is `succ` at that window's start.
-        let e = unsafe { *self.succ_table().get_unchecked(t) };
+        let succ = self.succ_table();
+        let e = unsafe { *succ.get_unchecked(t) };
         let dist = (e & CHANGE_MASK) as usize;
-        if e & OPEN_FLAG != 0 {
+        let open = e & OPEN_FLAG != 0;
+
+        if open {
             if dist as i64 * 60_000_000_000 - sub_dur_nanos >= req_nanos {
-                return Some(Duration::zero());
+                return Some((0, sub_seconds, sub_nanos));
             }
         } else {
-            let start_m = (t + dist) % MINUTES_PER_WEEK;
-            let next_len =
-                (unsafe { *self.succ_table().get_unchecked(start_m) } & CHANGE_MASK) as usize;
+            let start_m = Self::wrap_add(t, dist);
+            let next_len = (unsafe { *succ.get_unchecked(start_m) } & CHANGE_MASK) as usize;
             if next_len >= req_minutes {
-                return Some(Self::duration_minus_sub(dist, sub_seconds, sub_nanos));
+                return Some((dist, sub_seconds, sub_nanos));
             }
         }
 
-        let start_idx = self.find_first_window_starting_at_or_after(t);
+        // Walk window starts through the successor table (at most one week's worth).
+        let mut candidate = if open {
+            let end = Self::wrap_add(t, dist);
+            let closed = unsafe { *succ.get_unchecked(end) };
+            Self::wrap_add(end, (closed & CHANGE_MASK) as usize)
+        } else {
+            let start_m = Self::wrap_add(t, dist);
+            let next_len = (unsafe { *succ.get_unchecked(start_m) } & CHANGE_MASK) as usize;
+            let end = Self::wrap_add(start_m, next_len);
+            let closed = unsafe { *succ.get_unchecked(end) };
+            Self::wrap_add(end, (closed & CHANGE_MASK) as usize)
+        };
 
         let n = self.windows.len();
-        let last_ends_at_week_end = self.windows[n - 1].end == MINUTES_PER_WEEK as u16;
-        let first_starts_at_zero = self.windows[0].start == 0;
-
-        for i in start_idx..n {
-            let w = unsafe { self.windows.get_unchecked(i) };
-            let effective_end = if i == n - 1 && last_ends_at_week_end && first_starts_at_zero {
-                MINUTES_PER_WEEK + (unsafe { self.windows.get_unchecked(0).end } as usize)
-            } else {
-                w.end as usize
-            };
-
-            if t >= (w.start as usize) {
-                let rem_nanos = ((effective_end - t) as i64) * 60_000_000_000 - sub_dur_nanos;
-                if rem_nanos >= req_nanos {
-                    return Some(Duration::zero());
-                }
-            } else {
-                if effective_end - (w.start as usize) >= req_minutes {
-                    let diff_min = (w.start as usize) - t;
-                    return Some(Self::duration_minus_sub(diff_min, sub_seconds, sub_nanos));
-                }
+        for _ in 0..n {
+            let e2 = unsafe { *succ.get_unchecked(candidate) };
+            let len = (e2 & CHANGE_MASK) as usize;
+            if len >= req_minutes {
+                let wait = if candidate > t {
+                    candidate - t
+                } else {
+                    MINUTES_PER_WEEK - t + candidate
+                };
+                return Some((wait, sub_seconds, sub_nanos));
             }
+            let end = Self::wrap_add(candidate, len);
+            let closed = unsafe { *succ.get_unchecked(end) };
+            candidate = Self::wrap_add(end, (closed & CHANGE_MASK) as usize);
         }
-
-        for i in 0..n {
-            let w = unsafe { self.windows.get_unchecked(i) };
-            let effective_end = if i == n - 1 && last_ends_at_week_end && first_starts_at_zero {
-                MINUTES_PER_WEEK + (unsafe { self.windows.get_unchecked(0).end } as usize)
-            } else {
-                w.end as usize
-            };
-
-            if effective_end - (w.start as usize) >= req_minutes {
-                let diff_min = (MINUTES_PER_WEEK - t) + (w.start as usize);
-                return Some(Self::duration_minus_sub(diff_min, sub_seconds, sub_nanos));
-            }
-        }
-
         None
+    }
+
+    #[inline(always)]
+    fn wrap_add(a: usize, b: usize) -> usize {
+        let s = a + b;
+        if s >= MINUTES_PER_WEEK {
+            s - MINUTES_PER_WEEK
+        } else {
+            s
+        }
     }
 
     /// Returns the exact timestamp when a job of duration `duration` can start.
     #[inline(always)]
     pub fn when<Tz: TimeZone>(&self, from: &DateTime<Tz>, duration: Duration) -> Option<DateTime<Tz>> {
-        let wait = self.get_time_to_open_for_duration(from, duration)?;
-        if wait.is_zero() {
+        let (diff_min, sub_seconds, sub_nanos) =
+            self.wait_minutes_for_duration(from, duration)?;
+        if diff_min == 0 {
             Some(from.clone())
         } else {
-            from.clone().checked_add_signed(wait)
+            Self::add_minutes_fast(from, diff_min, sub_seconds, sub_nanos)
         }
     }
 
@@ -417,16 +573,13 @@ impl OpenHours {
             return Some(dt.clone() + Duration::weeks(52));
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::get_week_minute_and_sub(dt);
+        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(dt);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         if e & OPEN_FLAG == 0 {
             return None;
         }
-        dt.clone().checked_add_signed(Self::duration_minus_sub(
-            (e & CHANGE_MASK) as usize,
-            sub_seconds,
-            sub_nanos,
-        ))
+        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
+        Self::add_minutes_fast(dt, (e & CHANGE_MASK) as usize, sub_seconds, sub_nanos)
     }
 
     /// Returns (is_currently_open, duration_until_next_state_change).
@@ -439,9 +592,10 @@ impl OpenHours {
             return (true, Duration::days(365));
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::get_week_minute_and_sub(dt);
+        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(dt);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         let open = e & OPEN_FLAG != 0;
+        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
         (open, Self::duration_minus_sub((e & CHANGE_MASK) as usize, sub_seconds, sub_nanos))
     }
 
@@ -455,31 +609,103 @@ impl OpenHours {
             return (true, dt.clone() + Duration::days(365));
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::get_week_minute_and_sub(dt);
+        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(dt);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         let open = e & OPEN_FLAG != 0;
-        let next_dt = dt
-            .clone()
-            .checked_add_signed(Self::duration_minus_sub((e & CHANGE_MASK) as usize, sub_seconds, sub_nanos))
+        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
+        let next_dt = Self::add_minutes_fast(dt, (e & CHANGE_MASK) as usize, sub_seconds, sub_nanos)
             .unwrap_or_else(|| dt.clone());
         (open, next_dt)
     }
 
+    /// Fast timezone-aware transition construction: adds `diff_min` whole minutes minus
+    /// the query instant's sub-minute remainder to `from`'s UTC datetime.
     #[inline(always)]
-    fn get_week_minute_and_sub<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64, i64) {
-        let raw_local = dt.timestamp() + dt.offset().fix().local_minus_utc() as i64;
-        let local_secs = raw_local as u64;
-        let mins = local_secs / 60 + 4320;
-        let week_min = (mins % (MINUTES_PER_WEEK as u64)) as usize;
+    fn add_minutes_fast<Tz: TimeZone>(
+        from: &DateTime<Tz>,
+        diff_min: usize,
+        sub_seconds: i64,
+        sub_nanos: i64,
+    ) -> Option<DateTime<Tz>> {
+        let naive = from.naive_utc();
+        let time = naive.time();
+        let frac = time.nanosecond();
+        if frac >= 1_000_000_000 {
+            return from.clone().checked_add_signed(Self::duration_minus_sub(
+                diff_min,
+                sub_seconds,
+                sub_nanos,
+            ));
+        }
+        let base = diff_min as i64 * 60 - sub_seconds;
+        let (add_secs, add_nanos) = if sub_nanos == 0 {
+            (base, 0)
+        } else {
+            (base - 1, 1_000_000_000 - sub_nanos)
+        };
+        let mut secs = time.num_seconds_from_midnight() as i64 + add_secs;
+        let mut nanos = frac as i64 + add_nanos;
+        if nanos >= 1_000_000_000 {
+            nanos -= 1_000_000_000;
+            secs += 1;
+        }
+        let carry = secs / 86_400;
+        let tod = (secs - carry * 86_400) as u32;
+        let date = naive.date();
+        let new_date = if carry == 0 {
+            date
+        } else {
+            date.checked_add_days(Days::new(carry as u64))?
+        };
+        let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos as u32)?;
+        let new_naive = NaiveDateTime::new(new_date, new_time);
+        Some(from.timezone().from_utc_datetime(&new_naive))
+    }
+
+    /// Week-minute plus sub-minute seconds for `dt`, using its local weekday and
+    /// time-of-day instead of a full epoch-day conversion. Falls back to the original
+    /// epoch arithmetic for pre-1971 dates so behavior matches for negative epochs.
+    #[inline(always)]
+    fn week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64) {
+        let naive = dt.naive_utc();
+        let date = naive.date();
+        if date.year() <= 1970 {
+            return Self::legacy_week_minute_and_sub_seconds(dt);
+        }
+        let offset = dt.offset().fix().local_minus_utc() as i64;
+        let mut local_tod = naive.time().num_seconds_from_midnight() as i64 + offset;
+        let mut dow = date.weekday().num_days_from_monday() as i64;
+        if local_tod < 0 {
+            local_tod += 86_400;
+            dow -= 1;
+            if dow < 0 {
+                dow += 7;
+            }
+        } else if local_tod >= 86_400 {
+            local_tod -= 86_400;
+            dow += 1;
+            if dow >= 7 {
+                dow -= 7;
+            }
+        }
+        let mins = (local_tod / 60) as usize;
+        let week_min = dow as usize * 1440 + mins;
+        let sub_seconds = local_tod - mins as i64 * 60;
+        (week_min, sub_seconds)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn legacy_week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64) {
+        let local_secs = (dt.timestamp() + dt.offset().fix().local_minus_utc() as i64) as u64;
+        let week_min = ((local_secs / 60 + 4320) % (MINUTES_PER_WEEK as u64)) as usize;
         let sub_seconds = (local_secs % 60) as i64;
-        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
-        (week_min, sub_seconds, sub_nanos)
+        (week_min, sub_seconds)
     }
 
     #[inline(always)]
     pub fn is_open_utc(&self, dt: &DateTime<chrono::Utc>) -> bool {
-        let local_secs = dt.timestamp() as u64;
-        let week_min = ((local_secs / 60 + 4320) % (MINUTES_PER_WEEK as u64)) as usize;
+        let (week_min, _) = Self::week_minute_and_sub_seconds(dt);
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
         unsafe { (*self.bitmask.get_unchecked(word) & mask) != 0 }
@@ -535,71 +761,6 @@ impl OpenHours {
             tbl.into_boxed_slice()
         })
         .as_ref()
-    }
-
-    /// Returns the index of the first window with `end > t` (or `windows.len()`), via an
-    /// unrolled compare chain for small window sets and a branch-light binary search
-    /// otherwise.
-    #[inline(always)]
-    fn find_first_window_starting_at_or_after(&self, t: usize) -> usize {
-        let windows: &[TimeWindow] = &self.windows;
-        let n = windows.len();
-        match n {
-            0 => 0,
-            1 => {
-                if (unsafe { windows.get_unchecked(0).end } as usize) > t {
-                    0
-                } else {
-                    1
-                }
-            }
-            2 => {
-                if (unsafe { windows.get_unchecked(0).end } as usize) > t {
-                    0
-                } else if (unsafe { windows.get_unchecked(1).end } as usize) > t {
-                    1
-                } else {
-                    2
-                }
-            }
-            3 => {
-                if (unsafe { windows.get_unchecked(0).end } as usize) > t {
-                    0
-                } else if (unsafe { windows.get_unchecked(1).end } as usize) > t {
-                    1
-                } else if (unsafe { windows.get_unchecked(2).end } as usize) > t {
-                    2
-                } else {
-                    3
-                }
-            }
-            4 => {
-                if (unsafe { windows.get_unchecked(0).end } as usize) > t {
-                    0
-                } else if (unsafe { windows.get_unchecked(1).end } as usize) > t {
-                    1
-                } else if (unsafe { windows.get_unchecked(2).end } as usize) > t {
-                    2
-                } else if (unsafe { windows.get_unchecked(3).end } as usize) > t {
-                    3
-                } else {
-                    4
-                }
-            }
-            _ => {
-                let mut low = 0;
-                let mut high = n;
-                while low < high {
-                    let mid = (low + high) >> 1;
-                    if (unsafe { windows.get_unchecked(mid).end } as usize) > t {
-                        high = mid;
-                    } else {
-                        low = mid + 1;
-                    }
-                }
-                low
-            }
-        }
     }
 
     fn parse_uncached(expression: &str) -> Self {
@@ -809,6 +970,9 @@ impl OpenHours {
         let hi = b.last().copied().unwrap_or(0);
         if lo >= 0x80 || hi >= 0x80 {
             return s.trim();
+        }
+        if !lo.is_ascii_whitespace() && !hi.is_ascii_whitespace() {
+            return s;
         }
         s.trim_ascii()
     }
@@ -1057,7 +1221,7 @@ impl<'de> Deserialize<'de> for OpenHours {
             where
                 E: de::Error,
             {
-                Ok(OpenHours::from_json_payload(value))
+                Ok(OpenHours::parse_owned(value))
             }
 
             fn visit_borrowed_str<E>(self, value: &'de str) -> Result<OpenHours, E>
@@ -1065,8 +1229,8 @@ impl<'de> Deserialize<'de> for OpenHours {
                 E: de::Error,
             {
                 // serde_json hands a borrowed `&'de str` for an unescaped JSON string;
-                // decode it through the same content-memoed single-clone path.
-                Ok(OpenHours::from_json_payload(value))
+                // decode it through the same cache-backed single-clone path.
+                Ok(OpenHours::parse_owned(value))
             }
         }
 
