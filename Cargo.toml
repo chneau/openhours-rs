@@ -1,7 +1,8 @@
 [package]
 name = "openhours"
 version = "1.0.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.100"
 authors = ["chneau <charles63500@gmail.com>"]
 description = "High-performance, zero-allocation OpenStreetMap opening_hours parser and evaluator in Rust."
 license = "MIT"
@@ -11,11 +12,11 @@ categories = ["date-and-time", "parser-implementations", "data-structures"]
 readme = "README.md"
 
 [dependencies]
-chrono = { version = "0.4.39", features = ["serde"] }
-serde = { version = "1.0.218", features = ["derive"] }
-serde_json = "1.0.139"
-rustc-hash = "2.1.1"
-parking_lot = "0.12.3"
+chrono = { version = "0.4.46", features = ["serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rustc-hash = "2.1.5"
+parking_lot = "0.13.0"
 
 [[example]]
 name = "benchmark"
