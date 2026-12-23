@@ -14,6 +14,11 @@ use std::sync::{Arc, LazyLock, OnceLock};
 pub const MINUTES_PER_WEEK: usize = 7 * 24 * 60; // 10,080
 pub const BITMASK_WORDS: usize = (MINUTES_PER_WEEK + 63) / 64; // 158
 
+/// Precomputed flags on [`OpenHoursInner`] so the empty / 24-7 guards are a single
+/// byte test instead of chasing the `windows` slice.
+const FLAG_EMPTY: u8 = 1;
+const FLAG_ALWAYS_OPEN: u8 = 2;
+
 /// High bit of a packed `succ` entry: set when the week-minute is open.
 const OPEN_FLAG: u16 = 0x8000;
 /// Low 15 bits of a packed `succ` entry: minutes to the next state change.
@@ -49,13 +54,14 @@ static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
     }
     Arc::new(OpenHours {
         inner: Arc::new(OpenHoursInner {
-            raw: Arc::from("24/7"),
-            windows: Arc::from(vec![TimeWindow {
+            raw: Box::from("24/7"),
+            windows: Box::from([TimeWindow {
                 start: 0,
                 end: MINUTES_PER_WEEK as u16,
             }]),
             bitmask: bm,
             succ: OnceLock::new(),
+            flags: FLAG_ALWAYS_OPEN,
         }),
     })
 });
@@ -63,10 +69,11 @@ static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
 static EMPTY: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
     Arc::new(OpenHours {
         inner: Arc::new(OpenHoursInner {
-            raw: Arc::from(""),
-            windows: Arc::from(Vec::<TimeWindow>::new()),
+            raw: Box::from(""),
+            windows: Box::from([]),
             bitmask: [0u64; BITMASK_WORDS],
             succ: OnceLock::new(),
+            flags: FLAG_EMPTY,
         }),
     })
 });
@@ -81,8 +88,8 @@ pub struct TimeWindow {
 #[repr(align(64))]
 #[doc(hidden)]
 pub struct OpenHoursInner {
-    raw: Arc<str>,
-    windows: Arc<[TimeWindow]>,
+    raw: Box<str>,
+    windows: Box<[TimeWindow]>,
     bitmask: [u64; BITMASK_WORDS],
     /// Lazily built per-minute successor table. `succ[m]` packs the answer for the
     /// week-minute `m`: bit 15 is the open flag, bits 0..14 hold the number of minutes
@@ -90,6 +97,8 @@ pub struct OpenHoursInner {
     /// when open). It is a pure function of `windows`, so it is bit-identical to the
     /// former lower-bound search, and being lazy means parse-only workloads never build it.
     succ: OnceLock<Box<[u16]>>,
+    /// `FLAG_EMPTY` / `FLAG_ALWAYS_OPEN`, derived from `windows` at construction.
+    flags: u8,
 }
 
 impl std::hash::Hash for OpenHoursInner {
@@ -159,7 +168,7 @@ impl OpenHours {
             }
         }
 
-        let parsed = Arc::new(Self::parse_uncached(trimmed));
+        let parsed = Arc::new(Self::parse_core(trimmed));
         let ptr = {
             let mut pool = INTERN_POOL.write();
             if let Some(entry) = pool.get(trimmed) {
@@ -227,7 +236,7 @@ impl OpenHours {
             }
         }
 
-        let parsed = Arc::new(Self::parse_uncached(trimmed));
+        let parsed = Arc::new(Self::parse_core(trimmed));
         let ptr = {
             let mut pool = INTERN_POOL.write();
             if let Some(entry) = pool.get(trimmed) {
@@ -242,6 +251,22 @@ impl OpenHours {
         OpenHours {
             inner: unsafe { Arc::clone(&(*ptr).inner) },
         }
+    }
+
+    /// Parse without consulting or populating the intern cache.
+    pub fn parse_uncached(expression: &str) -> Self {
+        let trimmed = Self::trim_ascii_str(expression);
+        if trimmed.is_empty() {
+            return OpenHours {
+                inner: Arc::clone(&EMPTY.inner),
+            };
+        }
+        if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
+            return OpenHours {
+                inner: Arc::clone(&ALWAYS_OPEN.inner),
+            };
+        }
+        Self::parse_core(trimmed)
     }
 
     /// Reconstructs an owned `Arc<OpenHours>` from a pool-owned pointer. The intern pool
@@ -388,15 +413,13 @@ impl OpenHours {
     /// Returns true if the schedule is 24/7.
     #[inline(always)]
     pub fn is_always_open(&self) -> bool {
-        self.windows.len() == 1
-            && self.windows[0].start == 0
-            && self.windows[0].end == MINUTES_PER_WEEK as u16
+        self.flags & FLAG_ALWAYS_OPEN != 0
     }
 
     /// Returns true if the schedule is completely closed / empty.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.windows.is_empty()
+        self.flags & FLAG_EMPTY != 0
     }
 
     /// Ultra-fast $O(1)$ scalar hardware bit testing using 64-bit integer timestamp math.
@@ -406,7 +429,7 @@ impl OpenHours {
     /// so no separate empty / always-open branch is required.
     #[inline(always)]
     pub fn is_open<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> bool {
-        let (week_min, _) = Self::week_minute_and_sub_seconds(dt);
+        let (week_min, _, _) = Self::week_minute_and_sub_seconds(dt);
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
         unsafe { (*self.bitmask.get_unchecked(word) & mask) != 0 }
@@ -430,19 +453,15 @@ impl OpenHours {
     /// Returns the duration until the next opening window (one lazy table load).
     #[inline(always)]
     pub fn get_time_to_open<Tz: TimeZone>(&self, from: &DateTime<Tz>) -> Option<Duration> {
-        if self.windows.is_empty() {
+        if self.is_empty() {
             return None;
         }
-        if self.is_always_open() {
-            return Some(Duration::zero());
-        }
 
-        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(from);
+        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(from);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         if e & OPEN_FLAG != 0 {
             return Some(Duration::zero());
         }
-        let sub_nanos = from.timestamp_subsec_nanos() as i64;
         Some(Self::duration_minus_sub((e & CHANGE_MASK) as usize, sub_seconds, sub_nanos))
     }
 
@@ -470,41 +489,49 @@ impl OpenHours {
         from: &DateTime<Tz>,
         required: Duration,
     ) -> Option<(usize, i64, i64)> {
-        if self.windows.is_empty() {
+        if self.is_empty() {
             return None;
         }
         let req_secs = required.num_seconds();
-        let req_nanos = req_secs
-            .checked_mul(1_000_000_000)
-            .and_then(|n| n.checked_add(required.subsec_nanos() as i64))
-            .unwrap_or(0);
+        let req_sub = required.subsec_nanos() as i64;
+        // Materialize the required duration in nanoseconds, matching the original
+        // checked-multiply behavior (zero or overflowing durations start now).
+        let req_nanos = if req_secs <= 0 {
+            if req_secs < 0 {
+                return Some((0, 0, 0));
+            }
+            req_sub
+        } else {
+            const MAX_WHOLE_SECS: i64 = i64::MAX / 1_000_000_000;
+            if req_secs > MAX_WHOLE_SECS {
+                return Some((0, 0, 0));
+            }
+            match (req_secs * 1_000_000_000).checked_add(req_sub) {
+                Some(n) => n,
+                None => return Some((0, 0, 0)),
+            }
+        };
         if req_nanos <= 0 {
             return Some((0, 0, 0));
         }
-        let req_minutes = ((req_secs + 59) / 60) as usize;
-        if req_minutes > MINUTES_PER_WEEK {
+        if req_secs > (MINUTES_PER_WEEK * 60) as i64 {
             return None;
         }
-        if self.is_always_open() {
-            return Some((0, 0, 0));
-        }
 
-        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(from);
-        let sub_nanos = from.timestamp_subsec_nanos() as i64;
-        let sub_dur_nanos = sub_seconds * 1_000_000_000 + sub_nanos;
+        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(from);
         let succ = self.succ_table();
         let e = unsafe { *succ.get_unchecked(t) };
         let dist = (e & CHANGE_MASK) as usize;
         let open = e & OPEN_FLAG != 0;
 
         if open {
-            if dist as i64 * 60_000_000_000 - sub_dur_nanos >= req_nanos {
+            if (dist as i64 * 60 - sub_seconds) * 1_000_000_000 - req_nanos >= sub_nanos {
                 return Some((0, sub_seconds, sub_nanos));
             }
         } else {
             let start_m = Self::wrap_add(t, dist);
             let next_len = (unsafe { *succ.get_unchecked(start_m) } & CHANGE_MASK) as usize;
-            if next_len >= req_minutes {
+            if next_len as i64 * 60 >= req_secs {
                 return Some((dist, sub_seconds, sub_nanos));
             }
         }
@@ -526,7 +553,7 @@ impl OpenHours {
         for _ in 0..n {
             let e2 = unsafe { *succ.get_unchecked(candidate) };
             let len = (e2 & CHANGE_MASK) as usize;
-            if len >= req_minutes {
+            if len as i64 * 60 >= req_secs {
                 let wait = if candidate > t {
                     candidate - t
                 } else {
@@ -566,53 +593,50 @@ impl OpenHours {
     /// Returns the end timestamp of the current open shift.
     #[inline(always)]
     pub fn get_current_shift_end<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> Option<DateTime<Tz>> {
-        if self.windows.is_empty() {
+        if self.is_empty() {
             return None;
         }
         if self.is_always_open() {
             return Some(dt.clone() + Duration::weeks(52));
         }
 
-        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(dt);
+        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         if e & OPEN_FLAG == 0 {
             return None;
         }
-        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
         Self::add_minutes_fast(dt, (e & CHANGE_MASK) as usize, sub_seconds, sub_nanos)
     }
 
     /// Returns (is_currently_open, duration_until_next_state_change).
     #[inline(always)]
     pub fn next_dur<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> (bool, Duration) {
-        if self.windows.is_empty() {
+        if self.is_empty() {
             return (false, Duration::zero());
         }
         if self.is_always_open() {
             return (true, Duration::days(365));
         }
 
-        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(dt);
+        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         let open = e & OPEN_FLAG != 0;
-        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
         (open, Self::duration_minus_sub((e & CHANGE_MASK) as usize, sub_seconds, sub_nanos))
     }
 
     /// Returns (is_currently_open, next_transition_timestamp).
     #[inline(always)]
     pub fn next_date<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> (bool, DateTime<Tz>) {
-        if self.windows.is_empty() {
+        if self.is_empty() {
             return (false, dt.clone());
         }
         if self.is_always_open() {
             return (true, dt.clone() + Duration::days(365));
         }
 
-        let (t, sub_seconds) = Self::week_minute_and_sub_seconds(dt);
+        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
         let e = unsafe { *self.succ_table().get_unchecked(t) };
         let open = e & OPEN_FLAG != 0;
-        let sub_nanos = dt.timestamp_subsec_nanos() as i64;
         let next_dt = Self::add_minutes_fast(dt, (e & CHANGE_MASK) as usize, sub_seconds, sub_nanos)
             .unwrap_or_else(|| dt.clone());
         (open, next_dt)
@@ -637,27 +661,29 @@ impl OpenHours {
                 sub_nanos,
             ));
         }
+        // `diff_min >= 1` for every caller, so the whole-second sum stays non-negative
+        // and fits in `u32`; staying unsigned keeps the day split a cheap 32-bit mul-shift.
         let base = diff_min as i64 * 60 - sub_seconds;
         let (add_secs, add_nanos) = if sub_nanos == 0 {
-            (base, 0)
+            (base, 0u32)
         } else {
-            (base - 1, 1_000_000_000 - sub_nanos)
+            (base - 1, (1_000_000_000 - sub_nanos) as u32)
         };
-        let mut secs = time.num_seconds_from_midnight() as i64 + add_secs;
-        let mut nanos = frac as i64 + add_nanos;
+        let mut secs = time.num_seconds_from_midnight().wrapping_add(add_secs as u32);
+        let mut nanos = frac + add_nanos;
         if nanos >= 1_000_000_000 {
             nanos -= 1_000_000_000;
-            secs += 1;
+            secs = secs.wrapping_add(1);
         }
         let carry = secs / 86_400;
-        let tod = (secs - carry * 86_400) as u32;
+        let tod = secs - carry * 86_400;
         let date = naive.date();
-        let new_date = if carry == 0 {
-            date
-        } else {
-            date.checked_add_days(Days::new(carry as u64))?
+        let new_date = match carry {
+            0 => date,
+            1 => date.succ_opt()?,
+            _ => date.checked_add_days(Days::new(carry as u64))?,
         };
-        let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos as u32)?;
+        let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos)?;
         let new_naive = NaiveDateTime::new(new_date, new_time);
         Some(from.timezone().from_utc_datetime(&new_naive))
     }
@@ -666,15 +692,29 @@ impl OpenHours {
     /// time-of-day instead of a full epoch-day conversion. Falls back to the original
     /// epoch arithmetic for pre-1971 dates so behavior matches for negative epochs.
     #[inline(always)]
-    fn week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64) {
+    fn week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64, i64) {
         let naive = dt.naive_utc();
         let date = naive.date();
         if date.year() <= 1970 {
             return Self::legacy_week_minute_and_sub_seconds(dt);
         }
-        let offset = dt.offset().fix().local_minus_utc() as i64;
-        let mut local_tod = naive.time().num_seconds_from_midnight() as i64 + offset;
-        let mut dow = date.weekday().num_days_from_monday() as i64;
+        let time = naive.time();
+        let offset = dt.offset().fix().local_minus_utc();
+        let tod = time.num_seconds_from_midnight();
+        let nanosecond = time.nanosecond();
+        let dow = date.weekday().num_days_from_monday();
+        // Zero-offset zones (UTC and any fixed zero offset) are the overwhelmingly common
+        // case: skip the day-wrap fixups and use unsigned division for the minute split.
+        if offset == 0 {
+            let mins = tod / 60;
+            return (
+                dow as usize * 1440 + mins as usize,
+                (tod - mins * 60) as i64,
+                nanosecond as i64,
+            );
+        }
+        let mut local_tod = tod as i64 + offset as i64;
+        let mut dow = dow as i64;
         if local_tod < 0 {
             local_tod += 86_400;
             dow -= 1;
@@ -691,21 +731,21 @@ impl OpenHours {
         let mins = (local_tod / 60) as usize;
         let week_min = dow as usize * 1440 + mins;
         let sub_seconds = local_tod - mins as i64 * 60;
-        (week_min, sub_seconds)
+        (week_min, sub_seconds, nanosecond as i64)
     }
 
     #[cold]
     #[inline(never)]
-    fn legacy_week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64) {
+    fn legacy_week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64, i64) {
         let local_secs = (dt.timestamp() + dt.offset().fix().local_minus_utc() as i64) as u64;
         let week_min = ((local_secs / 60 + 4320) % (MINUTES_PER_WEEK as u64)) as usize;
         let sub_seconds = (local_secs % 60) as i64;
-        (week_min, sub_seconds)
+        (week_min, sub_seconds, dt.timestamp_subsec_nanos() as i64)
     }
 
     #[inline(always)]
     pub fn is_open_utc(&self, dt: &DateTime<chrono::Utc>) -> bool {
-        let (week_min, _) = Self::week_minute_and_sub_seconds(dt);
+        let (week_min, _, _) = Self::week_minute_and_sub_seconds(dt);
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
         unsafe { (*self.bitmask.get_unchecked(word) & mask) != 0 }
@@ -763,7 +803,7 @@ impl OpenHours {
         .as_ref()
     }
 
-    fn parse_uncached(expression: &str) -> Self {
+    fn parse_core(expression: &str) -> Self {
         // Accumulate open minutes directly into the week bitmask (158 words) instead of a
         // one-byte-per-minute scratch array, so the per-parse cost scales with the number
         // of rules rather than with MINUTES_PER_WEEK.
@@ -873,13 +913,23 @@ impl OpenHours {
                 end: MINUTES_PER_WEEK as u16,
             });
         }
-        win_list.shrink_to_fit();
+        let flags = if win_list.is_empty() {
+            FLAG_EMPTY
+        } else if win_list.len() == 1
+            && win_list[0].start == 0
+            && win_list[0].end == MINUTES_PER_WEEK as u16
+        {
+            FLAG_ALWAYS_OPEN
+        } else {
+            0
+        };
         OpenHours {
             inner: Arc::new(OpenHoursInner {
-                raw: Arc::from(expression),
-                windows: Arc::from(win_list),
+                raw: Box::from(expression),
+                windows: win_list.into_boxed_slice(),
                 bitmask: bm,
                 succ: OnceLock::new(),
+                flags,
             }),
         }
     }
@@ -1185,6 +1235,7 @@ impl FromStr for OpenHours {
     type Err = std::convert::Infallible;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self::parse_uncached(s))
+
     }
 }
 

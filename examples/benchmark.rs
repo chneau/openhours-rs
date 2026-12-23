@@ -82,10 +82,7 @@ fn main() {
     let oh = OpenHours::parse(complex_expr);
     let start = Utc.with_ymd_and_hms(2026, 5, 18, 0, 0, 0).unwrap();
     let fixed_time = Utc.with_ymd_and_hms(2026, 5, 18, 10, 0, 0).unwrap();
-    let iterations = 10_000;
     let four_hours = Duration::hours(4);
-    // Base workload sizes; each step is repeated until it runs for TARGET_MS.
-    let bench_scale = 10;
 
     // Warm-up
     let json_str = format!("\"{}\"", complex_expr);
@@ -96,9 +93,9 @@ fn main() {
         let _: OpenHours = serde_json::from_str(&json_str).unwrap();
     }
 
-    // Precalculate timelines up-front matching Go and C# so that chrono's DateTime addition
-    // is not measured inside the algorithm benchmark loops.
-    let rolling_count = iterations * 10 * bench_scale;
+    // Precalculate timelines up-front so chrono's DateTime addition is not
+    // measured inside the algorithm benchmark loops.
+    let rolling_count = 100_000;
     let mut rolling_timeline = Vec::with_capacity(rolling_count);
     for i in 0..rolling_count {
         rolling_timeline.push(start + Duration::minutes(i as i64));
@@ -121,7 +118,7 @@ fn main() {
     );
 
     // 2. IsOpen (1M pure calls)
-    let (ms2, a2, n2) = measure(1_000_000 * bench_scale, |_| {
+    let (ms2, a2, n2) = measure(1_000_000, |_| {
         std::hint::black_box(oh.is_open(std::hint::black_box(&fixed_time)));
     });
     println!(
@@ -132,7 +129,7 @@ fn main() {
     );
 
     // 3. GetTimeToOpen (10k calls)
-    let (ms3, a3, n3) = measure(iterations * bench_scale, |i| {
+    let (ms3, a3, n3) = measure(10_000, |i| {
         std::hint::black_box(oh.get_time_to_open(std::hint::black_box(&hour_timeline[i % 168])));
     });
     println!(
@@ -143,7 +140,7 @@ fn main() {
     );
 
     // 4. GetTimeToOpenForDuration 4h (10k calls)
-    let (ms4, a4, n4) = measure(iterations * bench_scale, |i| {
+    let (ms4, a4, n4) = measure(10_000, |i| {
         std::hint::black_box(oh.get_time_to_open_for_duration(
             std::hint::black_box(&hour_timeline[i % 168]),
             std::hint::black_box(four_hours),
@@ -157,7 +154,7 @@ fn main() {
     );
 
     // 5. When 4h (10k calls)
-    let (ms5, a5, n5) = measure(iterations * bench_scale, |i| {
+    let (ms5, a5, n5) = measure(10_000, |i| {
         std::hint::black_box(oh.when(
             std::hint::black_box(&hour_timeline[i % 168]),
             std::hint::black_box(four_hours),
@@ -171,7 +168,7 @@ fn main() {
     );
 
     // 6. NextDur (10k calls)
-    let (ms6, a6, n6) = measure(iterations * bench_scale, |i| {
+    let (ms6, a6, n6) = measure(10_000, |i| {
         std::hint::black_box(oh.next_dur(std::hint::black_box(&hour_timeline[i % 168])));
     });
     println!(
@@ -182,7 +179,7 @@ fn main() {
     );
 
     // 7. NextDate (10k calls)
-    let (ms7, a7, n7) = measure(iterations * bench_scale, |i| {
+    let (ms7, a7, n7) = measure(10_000, |i| {
         std::hint::black_box(oh.next_date(std::hint::black_box(&hour_timeline[i % 168])));
     });
     println!(
@@ -193,7 +190,7 @@ fn main() {
     );
 
     // 8. Parse Cached (1k calls)
-    let (ms8, a8, n8) = measure(1_000 * bench_scale, |_| {
+    let (ms8, a8, n8) = measure(10_000, |_| {
         std::hint::black_box(OpenHours::parse(std::hint::black_box(complex_expr)));
     });
     println!(
@@ -204,7 +201,7 @@ fn main() {
     );
 
     // 9. JSON Deserialize (1k calls)
-    let (ms9, a9, n9) = measure(1_000 * bench_scale, |_| {
+    let (ms9, a9, n9) = measure(10_000, |_| {
         let obj: OpenHours = serde_json::from_str(std::hint::black_box(&json_str)).unwrap();
         std::hint::black_box(obj);
     });
@@ -215,14 +212,19 @@ fn main() {
         a9 as f64 / n9 as f64
     );
 
-    // 10. Stress Test (5,000 unique objects)
-    let (ms10, a10, n10) = measure(5_000 * bench_scale, |i| {
-        let h_start = 8 + (i % 60) / 60;
-        let m_start = i % 60;
-        let h_end = 17 + (i % 60) / 60;
-        let m_end = i % 60;
-        let expr = format!("Mo-Fr {:02}:{:02}-{:02}:{:02}", h_start, m_start, h_end, m_end);
-        std::hint::black_box(OpenHours::parse(std::hint::black_box(&expr)));
+    // 10. Stress Test (5,000 unique objects): precomputed 5,000 distinct
+    // expressions, each parsed through the uncached parser.
+    let stress_pool: Vec<String> = (0..5_000)
+        .map(|i| {
+            let start_h = 6 + (i % 12);
+            let start_m = (i / 12) % 60;
+            let end_h = 18 + (i / 720) % 5;
+            let end_m = (i / 3600) % 60;
+            format!("Mo-Fr {:02}:{:02}-{:02}:{:02}", start_h, start_m, end_h, end_m)
+        })
+        .collect();
+    let (ms10, a10, n10) = measure(5_000, |i| {
+        std::hint::black_box(OpenHours::parse_uncached(std::hint::black_box(&stress_pool[i])));
     });
     println!(
         "10. Stress Test (5,000 unique objects):    {:4} ms ({:.4} ms/obj, {:.1} B/obj)",
