@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 pub const MINUTES_PER_WEEK: usize = 7 * 24 * 60; // 10,080
 pub const BITMASK_WORDS: usize = (MINUTES_PER_WEEK + 63) / 64; // 158
@@ -47,32 +47,52 @@ static L2_CACHE: [AtomicPtr<OpenHours>; L2_SETS * 2] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
 
 static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
-    let mut bm = [!0u64; BITMASK_WORDS];
+    let mut bm = vec![!0u64; BITMASK_WORDS];
     let rem = MINUTES_PER_WEEK % 64;
     if rem != 0 {
         bm[BITMASK_WORDS - 1] = (1u64 << rem) - 1;
     }
+    let bm_arr: Box<[u64; BITMASK_WORDS]> = bm.into_boxed_slice().try_into().unwrap();
+    let bm_ptr = Box::into_raw(bm_arr);
     Arc::new(OpenHours {
         inner: Arc::new(OpenHoursInner {
-            raw: Box::from("24/7"),
-            windows: Box::from([TimeWindow {
-                start: 0,
-                end: MINUTES_PER_WEEK as u16,
-            }]),
-            bitmask: bm,
-            succ: OnceLock::new(),
+            raw: RawStr::from_str("24/7"),
+            windows: Windows::Inline {
+                len: 1,
+                data: [
+                    TimeWindow {
+                        start: 0,
+                        end: MINUTES_PER_WEEK as u16,
+                    },
+                    TimeWindow { start: 0, end: 0 },
+                    TimeWindow { start: 0, end: 0 },
+                    TimeWindow { start: 0, end: 0 },
+                    TimeWindow { start: 0, end: 0 },
+                    TimeWindow { start: 0, end: 0 },
+                    TimeWindow { start: 0, end: 0 },
+                    TimeWindow { start: 0, end: 0 },
+                ],
+            },
+            bitmask: AtomicPtr::new(bm_ptr),
+            succ: AtomicPtr::new(std::ptr::null_mut()),
             flags: FLAG_ALWAYS_OPEN,
         }),
     })
 });
 
 static EMPTY: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
+    let bm_arr: Box<[u64; BITMASK_WORDS]> =
+        vec![0u64; BITMASK_WORDS].into_boxed_slice().try_into().unwrap();
+    let bm_ptr = Box::into_raw(bm_arr);
     Arc::new(OpenHours {
         inner: Arc::new(OpenHoursInner {
-            raw: Box::from(""),
-            windows: Box::from([]),
-            bitmask: [0u64; BITMASK_WORDS],
-            succ: OnceLock::new(),
+            raw: RawStr::from_str(""),
+            windows: Windows::Inline {
+                len: 0,
+                data: [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS],
+            },
+            bitmask: AtomicPtr::new(bm_ptr),
+            succ: AtomicPtr::new(std::ptr::null_mut()),
             flags: FLAG_EMPTY,
         }),
     })
@@ -84,21 +104,499 @@ pub struct TimeWindow {
     pub end: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[repr(align(64))]
+const INLINE_RAW: usize = 24;
+const INLINE_WINDOWS: usize = 8;
+
+/// Small-string optimization for the stored expression: schedules up to 24 bytes
+/// (the common single-rule case) live inline in the `Arc` payload, avoiding a
+/// separate heap allocation and an extra pointer chase on cache hits.
+///
+/// The compact fixed-offset layout lets the cache hit path load the length and data
+/// without an enum tag; long expressions store their heap pointer in the same first
+/// eight bytes of `data`.
+#[repr(C, align(8))]
+struct RawStr {
+    data: [u8; INLINE_RAW],
+    len: u32,
+}
+
+impl RawStr {
+    #[inline(always)]
+    fn from_str(s: &str) -> Self {
+        let n = s.len();
+        let mut rs = RawStr {
+            data: [0u8; INLINE_RAW],
+            len: n as u32,
+        };
+        if n <= INLINE_RAW {
+            rs.data[..n].copy_from_slice(s.as_bytes());
+        } else {
+            let ptr = Box::into_raw(Box::<str>::from(s)) as *mut u8;
+            rs.data[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
+        }
+        rs
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    fn heap_ptr(&self) -> *mut u8 {
+        usize::from_ne_bytes(self.data[..8].try_into().unwrap()) as *mut u8
+    }
+
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        let n = self.len as usize;
+        if n <= INLINE_RAW {
+            unsafe { std::str::from_utf8_unchecked(&self.data[..n]) }
+        } else {
+            let ptr = self.heap_ptr();
+            unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, n))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eq_bytes(&self, target: &[u8]) -> bool {
+        let n = self.len as usize;
+        if n != target.len() {
+            return false;
+        }
+        if n <= INLINE_RAW {
+            OpenHours::bytes_eq(&self.data[..n], target)
+        } else {
+            let ptr = self.heap_ptr();
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
+            OpenHours::bytes_eq(bytes, target)
+        }
+    }
+}
+
+impl Drop for RawStr {
+    #[inline]
+    fn drop(&mut self) {
+        let n = self.len as usize;
+        if n > INLINE_RAW {
+            let ptr = self.heap_ptr();
+            unsafe {
+                let bytes = std::slice::from_raw_parts_mut(ptr, n);
+                let s = std::str::from_utf8_unchecked_mut(bytes);
+                drop(Box::from_raw(s as *mut str));
+            }
+        }
+    }
+}
+
+impl fmt::Debug for RawStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for RawStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+impl Eq for RawStr {}
+
+/// Small-vector storage for the baked disjoint windows. Up to 8 windows (covers
+/// typical daily schedules) live inline in the `Arc` payload; larger schedules
+/// spill to a boxed slice.
+#[derive(Debug, Clone)]
+enum Windows {
+    Inline {
+        len: u8,
+        data: [TimeWindow; INLINE_WINDOWS],
+    },
+    Heap(Box<[TimeWindow]>),
+}
+
+impl Windows {
+    #[inline(always)]
+    fn as_slice(&self) -> &[TimeWindow] {
+        match self {
+            Windows::Inline { len, data } => &data[..*len as usize],
+            Windows::Heap(w) => w,
+        }
+    }
+}
+
+impl PartialEq for Windows {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for Windows {}
+
+const PARSE_INLINE_WINDOWS: usize = 16;
+
+/// Sorted list of disjoint, non-adjacent open windows used while parsing. Rules are
+/// applied directly as union/subtraction of intervals, so parsing never touches a
+/// week-sized bitmask. Up to 16 windows stay on the stack; pathological schedules
+/// spill to a `Vec`.
+struct WindowBuf {
+    inline: [TimeWindow; PARSE_INLINE_WINDOWS],
+    len: usize,
+    spill: Option<Vec<TimeWindow>>,
+}
+
+impl WindowBuf {
+    #[inline(always)]
+    fn new() -> Self {
+        WindowBuf {
+            inline: [TimeWindow { start: 0, end: 0 }; PARSE_INLINE_WINDOWS],
+            len: 0,
+            spill: None,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match &self.spill {
+            Some(v) => v.len(),
+            None => self.len,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> TimeWindow {
+        match &self.spill {
+            Some(v) => v[i],
+            None => self.inline[i],
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, i: usize, w: TimeWindow) {
+        match &mut self.spill {
+            Some(v) => v[i] = w,
+            None => self.inline[i] = w,
+        }
+    }
+
+    #[inline]
+    fn insert_at(&mut self, i: usize, w: TimeWindow) {
+        if let Some(v) = &mut self.spill {
+            v.insert(i, w);
+            return;
+        }
+        if self.len < PARSE_INLINE_WINDOWS {
+            self.inline.copy_within(i..self.len, i + 1);
+            self.inline[i] = w;
+            self.len += 1;
+        } else {
+            let mut v = Vec::with_capacity(PARSE_INLINE_WINDOWS * 2);
+            v.extend_from_slice(&self.inline[..i]);
+            v.push(w);
+            v.extend_from_slice(&self.inline[i..self.len]);
+            self.spill = Some(v);
+            self.len = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn push_end(&mut self, w: TimeWindow) {
+        if self.spill.is_none() && self.len < PARSE_INLINE_WINDOWS {
+            self.inline[self.len] = w;
+            self.len += 1;
+        } else {
+            self.insert_at(self.len(), w);
+        }
+    }
+
+    #[inline(always)]
+    fn remove_at(&mut self, i: usize) {
+        if let Some(v) = &mut self.spill {
+            v.remove(i);
+        } else {
+            self.inline.copy_within(i + 1..self.len, i);
+            self.len -= 1;
+        }
+    }
+
+    #[inline]
+    fn spill_push(&mut self, w: TimeWindow) {
+        let mut v = Vec::with_capacity(PARSE_INLINE_WINDOWS * 2);
+        v.extend_from_slice(&self.inline[..self.len]);
+        v.push(w);
+        self.spill = Some(v);
+        self.len = 0;
+    }
+
+    #[inline]
+    fn add_range_vec(v: &mut Vec<TimeWindow>, l: u16, h: u16) {
+        let mut i = 0;
+        while i < v.len() && v[i].end < l {
+            i += 1;
+        }
+        let (mut ns, mut ne) = (l, h);
+        while i < v.len() && v[i].start <= ne {
+            let w = v[i];
+            if w.start < ns {
+                ns = w.start;
+            }
+            if w.end > ne {
+                ne = w.end;
+            }
+            v.remove(i);
+        }
+        v.insert(i, TimeWindow { start: ns, end: ne });
+    }
+
+    #[inline]
+    fn remove_range_vec(v: &mut Vec<TimeWindow>, l: u16, h: u16) {
+        let mut i = 0;
+        while i < v.len() {
+            let w = v[i];
+            if w.end <= l {
+                i += 1;
+                continue;
+            }
+            if w.start >= h {
+                break;
+            }
+            if w.start >= l && w.end <= h {
+                v.remove(i);
+                continue;
+            }
+            if w.start < l && w.end > h {
+                v[i].end = l;
+                v.insert(i + 1, TimeWindow { start: h, end: w.end });
+                break;
+            }
+            if w.start < l {
+                v[i].end = l;
+                i += 1;
+            } else {
+                v[i].start = h;
+                break;
+            }
+        }
+    }
+
+    /// Unions `[l, h)` (linear, `l < h <= MINUTES_PER_WEEK`) into the sorted window list.
+    #[inline]
+    fn add_range(&mut self, l: usize, h: usize) {
+        let (l, h) = (l as u16, h as u16);
+        if let Some(v) = &mut self.spill {
+            Self::add_range_vec(v, l, h);
+            return;
+        }
+        let n = self.len;
+        if n == 0 {
+            self.inline[0] = TimeWindow { start: l, end: h };
+            self.len = 1;
+            return;
+        }
+        let last = self.inline[n - 1];
+        if last.end < l {
+            // Ranges are usually applied in chronological order: append in O(1).
+            let w = TimeWindow { start: l, end: h };
+            if n < PARSE_INLINE_WINDOWS {
+                self.inline[n] = w;
+                self.len = n + 1;
+            } else {
+                self.spill_push(w);
+            }
+            return;
+        }
+        if last.end == l {
+            self.inline[n - 1].end = h;
+            return;
+        }
+        if l >= last.start {
+            if h > last.end {
+                self.inline[n - 1].end = h;
+            }
+            return;
+        }
+        // Out-of-order or overlapping range: merge against the full inline list.
+        let mut i = 0;
+        while i < n && self.inline[i].end < l {
+            i += 1;
+        }
+        let (mut ns, mut ne) = (l, h);
+        while i < self.len && self.inline[i].start <= ne {
+            let w = self.inline[i];
+            if w.start < ns {
+                ns = w.start;
+            }
+            if w.end > ne {
+                ne = w.end;
+            }
+            self.inline.copy_within(i + 1..self.len, i);
+            self.len -= 1;
+        }
+        let merged = TimeWindow { start: ns, end: ne };
+        if self.len < PARSE_INLINE_WINDOWS {
+            self.inline.copy_within(i..self.len, i + 1);
+            self.inline[i] = merged;
+            self.len += 1;
+        } else {
+            let mut v = Vec::with_capacity(PARSE_INLINE_WINDOWS * 2);
+            v.extend_from_slice(&self.inline[..i]);
+            v.push(merged);
+            v.extend_from_slice(&self.inline[i..self.len]);
+            self.spill = Some(v);
+            self.len = 0;
+        }
+    }
+
+    /// Subtracts `[l, h)` (linear, `l < h <= MINUTES_PER_WEEK`) from the sorted window list.
+    #[inline]
+    fn remove_range(&mut self, l: usize, h: usize) {
+        let (l, h) = (l as u16, h as u16);
+        if let Some(v) = &mut self.spill {
+            Self::remove_range_vec(v, l, h);
+            return;
+        }
+        let n = self.len;
+        if n == 0 || self.inline[n - 1].end <= l || self.inline[0].start >= h {
+            return;
+        }
+        let mut i = 0;
+        while i < self.len {
+            let w = self.inline[i];
+            if w.end <= l {
+                i += 1;
+                continue;
+            }
+            if w.start >= h {
+                break;
+            }
+            if w.start >= l && w.end <= h {
+                self.inline.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                continue;
+            }
+            if w.start < l && w.end > h {
+                self.inline[i].end = l;
+                let right = TimeWindow { start: h, end: w.end };
+                if self.len < PARSE_INLINE_WINDOWS {
+                    self.inline.copy_within(i + 1..self.len, i + 2);
+                    self.inline[i + 1] = right;
+                    self.len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(PARSE_INLINE_WINDOWS * 2);
+                    v.extend_from_slice(&self.inline[..=i]);
+                    v.push(right);
+                    v.extend_from_slice(&self.inline[i + 1..self.len]);
+                    self.spill = Some(v);
+                    self.len = 0;
+                }
+                break;
+            }
+            if w.start < l {
+                self.inline[i].end = l;
+                i += 1;
+            } else {
+                self.inline[i].start = h;
+                break;
+            }
+        }
+    }
+
+    /// Applies `value` to minute range `[lo, hi)`, wrapping around the week boundary.
+    #[inline]
+    fn apply_range(&mut self, lo: usize, hi: usize, value: bool) {
+        if lo >= hi {
+            return;
+        }
+        let n = hi - lo;
+        let l = lo % MINUTES_PER_WEEK;
+        if l + n <= MINUTES_PER_WEEK {
+            if value {
+                self.add_range(l, l + n);
+            } else {
+                self.remove_range(l, l + n);
+            }
+        } else {
+            let split = l + n - MINUTES_PER_WEEK;
+            if value {
+                self.add_range(l, MINUTES_PER_WEEK);
+                self.add_range(0, split);
+            } else {
+                self.remove_range(l, MINUTES_PER_WEEK);
+                self.remove_range(0, split);
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> Windows {
+        if let Some(v) = self.spill {
+            return Windows::Heap(v.into_boxed_slice());
+        }
+        let n = self.len;
+        if n <= INLINE_WINDOWS {
+            let mut data = [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS];
+            data[..n].copy_from_slice(&self.inline[..n]);
+            Windows::Inline {
+                len: n as u8,
+                data,
+            }
+        } else {
+            Windows::Heap(self.inline[..n].to_vec().into_boxed_slice())
+        }
+    }
+}
+
 #[doc(hidden)]
 pub struct OpenHoursInner {
-    raw: Box<str>,
-    windows: Box<[TimeWindow]>,
-    bitmask: [u64; BITMASK_WORDS],
+    raw: RawStr,
+    windows: Windows,
+    /// Lazily built per-minute open bitmask. It is a pure function of `windows`, so
+    /// parse-only workloads never allocate or populate it. The pointer is null until
+    /// built and then permanently owns one boxed bitmask.
+    bitmask: AtomicPtr<[u64; BITMASK_WORDS]>,
     /// Lazily built per-minute successor table. `succ[m]` packs the answer for the
     /// week-minute `m`: bit 15 is the open flag, bits 0..14 hold the number of minutes
     /// until the next state change (window start when closed, window end / week-wrap
     /// when open). It is a pure function of `windows`, so it is bit-identical to the
     /// former lower-bound search, and being lazy means parse-only workloads never build it.
-    succ: OnceLock<Box<[u16]>>,
+    succ: AtomicPtr<[u16; MINUTES_PER_WEEK]>,
     /// `FLAG_EMPTY` / `FLAG_ALWAYS_OPEN`, derived from `windows` at construction.
     flags: u8,
+}
+
+impl fmt::Debug for OpenHoursInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenHoursInner")
+            .field("raw", &self.raw.as_str())
+            .field("windows", &self.windows.as_slice())
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
+impl PartialEq for OpenHoursInner {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        // Lazy tables are pure functions of `windows`; compare only the source fields
+        // so equality does not depend on whether a query has run.
+        self.raw == other.raw && self.windows == other.windows
+    }
+}
+impl Eq for OpenHoursInner {}
+
+impl Drop for OpenHoursInner {
+    fn drop(&mut self) {
+        let bm = self.bitmask.load(Ordering::Relaxed);
+        if !bm.is_null() {
+            unsafe { drop(Box::from_raw(bm)) };
+        }
+        let succ = self.succ.load(Ordering::Relaxed);
+        if !succ.is_null() {
+            unsafe { drop(Box::from_raw(succ)) };
+        }
+    }
 }
 
 impl std::hash::Hash for OpenHoursInner {
@@ -106,9 +604,8 @@ impl std::hash::Hash for OpenHoursInner {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // The lazy tables are derived from `windows`, so they are excluded to keep
         // hashing deterministic regardless of whether a query has run.
-        self.raw.hash(state);
-        self.windows.hash(state);
-        self.bitmask.hash(state);
+        self.raw.as_str().hash(state);
+        self.windows.as_slice().hash(state);
     }
 }
 
@@ -135,14 +632,14 @@ impl OpenHours {
     /// Parses an OSM opening_hours expression with global lock-free caching.
     #[inline(always)]
     pub fn parse(expression: &str) -> Arc<Self> {
+        if let Some(ptr) = Self::cached_ptr(expression) {
+            return unsafe { Self::arc_from_interned(ptr) };
+        }
         if expression.is_empty() {
             return Arc::clone(&EMPTY);
         }
         if expression.len() == 4 && expression.eq_ignore_ascii_case("24/7") {
             return Arc::clone(&ALWAYS_OPEN);
-        }
-        if let Some(ptr) = Self::cached_ptr(expression) {
-            return unsafe { Self::arc_from_interned(ptr) };
         }
 
         let trimmed = Self::trim_ascii_str(expression);
@@ -189,6 +686,11 @@ impl OpenHours {
     /// the `Deserialize` fast path.
     #[inline]
     pub fn parse_owned(expression: &str) -> Self {
+        if let Some(ptr) = Self::cached_ptr(expression) {
+            return OpenHours {
+                inner: unsafe { Arc::clone(&(*ptr).inner) },
+            };
+        }
         if expression.is_empty() {
             return OpenHours {
                 inner: Arc::clone(&EMPTY.inner),
@@ -197,11 +699,6 @@ impl OpenHours {
         if expression.len() == 4 && expression.eq_ignore_ascii_case("24/7") {
             return OpenHours {
                 inner: Arc::clone(&ALWAYS_OPEN.inner),
-            };
-        }
-        if let Some(ptr) = Self::cached_ptr(expression) {
-            return OpenHours {
-                inner: unsafe { Arc::clone(&(*ptr).inner) },
             };
         }
 
@@ -285,7 +782,7 @@ impl OpenHours {
         let p = L1_CACHE.load(Ordering::Acquire);
         if !p.is_null() {
             let oh = unsafe { &*p };
-            if Self::bytes_eq(oh.raw.as_bytes(), target) {
+            if oh.raw.eq_bytes(target) {
                 return Some(p);
             }
         }
@@ -295,7 +792,7 @@ impl OpenHours {
             let p = L2_CACHE[base + slot].load(Ordering::Acquire);
             if !p.is_null() {
                 let oh = unsafe { &*p };
-                if Self::bytes_eq(oh.raw.as_bytes(), target) {
+                if oh.raw.eq_bytes(target) {
                     L1_CACHE.store(p, Ordering::Release);
                     return Some(p);
                 }
@@ -401,13 +898,13 @@ impl OpenHours {
     /// Returns the raw OSM expression.
     #[inline(always)]
     pub fn raw(&self) -> &str {
-        &self.raw
+        self.raw.as_str()
     }
 
     /// Returns the slice of baked disjoint time windows.
     #[inline(always)]
     pub fn windows(&self) -> &[TimeWindow] {
-        &self.windows
+        self.windows.as_slice()
     }
 
     /// Returns true if the schedule is 24/7.
@@ -429,19 +926,21 @@ impl OpenHours {
     /// so no separate empty / always-open branch is required.
     #[inline(always)]
     pub fn is_open<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> bool {
-        let (week_min, _, _) = Self::week_minute_and_sub_seconds(dt);
+        let week_min = Self::week_minute(dt);
+        let bm = self.bitmask();
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
-        unsafe { (*self.bitmask.get_unchecked(word) & mask) != 0 }
+        unsafe { (*bm.get_unchecked(word) & mask) != 0 }
     }
 
     /// Point-in-time check for NaiveDateTime.
     #[inline(always)]
     pub fn is_open_naive(&self, dt: &NaiveDateTime) -> bool {
         let week_min = Self::get_week_minute_naive(dt.weekday(), dt.hour(), dt.minute());
+        let bm = self.bitmask();
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
-        (self.bitmask[word] & mask) != 0
+        (bm[word] & mask) != 0
     }
 
     /// Alias for is_open.
@@ -494,10 +993,14 @@ impl OpenHours {
         }
         let req_secs = required.num_seconds();
         let req_sub = required.subsec_nanos() as i64;
+        let week_secs = (MINUTES_PER_WEEK * 60) as i64;
         // Materialize the required duration in nanoseconds, matching the original
         // checked-multiply behavior (zero or overflowing durations start now).
-        let req_nanos = if req_secs <= 0 {
-            if req_secs < 0 {
+        // The 1..=week_secs range cannot overflow and is the only hot case.
+        let req_nanos = if req_secs > 0 && req_secs <= week_secs {
+            req_secs * 1_000_000_000 + req_sub
+        } else if req_secs <= 0 {
+            if req_secs < 0 || req_sub <= 0 {
                 return Some((0, 0, 0));
             }
             req_sub
@@ -507,16 +1010,10 @@ impl OpenHours {
                 return Some((0, 0, 0));
             }
             match (req_secs * 1_000_000_000).checked_add(req_sub) {
-                Some(n) => n,
-                None => return Some((0, 0, 0)),
+                Some(n) if n > 0 => return None,
+                _ => return Some((0, 0, 0)),
             }
         };
-        if req_nanos <= 0 {
-            return Some((0, 0, 0));
-        }
-        if req_secs > (MINUTES_PER_WEEK * 60) as i64 {
-            return None;
-        }
 
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(from);
         let succ = self.succ_table();
@@ -549,16 +1046,14 @@ impl OpenHours {
             Self::wrap_add(end, (closed & CHANGE_MASK) as usize)
         };
 
-        let n = self.windows.len();
+        let n = self.windows.as_slice().len();
         for _ in 0..n {
             let e2 = unsafe { *succ.get_unchecked(candidate) };
             let len = (e2 & CHANGE_MASK) as usize;
             if len as i64 * 60 >= req_secs {
-                let wait = if candidate > t {
-                    candidate - t
-                } else {
-                    MINUTES_PER_WEEK - t + candidate
-                };
+                let wait = candidate - t
+                    + (MINUTES_PER_WEEK
+                        & 0usize.wrapping_sub((candidate < t) as usize));
                 return Some((wait, sub_seconds, sub_nanos));
             }
             let end = Self::wrap_add(candidate, len);
@@ -571,11 +1066,7 @@ impl OpenHours {
     #[inline(always)]
     fn wrap_add(a: usize, b: usize) -> usize {
         let s = a + b;
-        if s >= MINUTES_PER_WEEK {
-            s - MINUTES_PER_WEEK
-        } else {
-            s
-        }
+        s - (MINUTES_PER_WEEK & 0usize.wrapping_sub((s >= MINUTES_PER_WEEK) as usize))
     }
 
     /// Returns the exact timestamp when a job of duration `duration` can start.
@@ -593,11 +1084,12 @@ impl OpenHours {
     /// Returns the end timestamp of the current open shift.
     #[inline(always)]
     pub fn get_current_shift_end<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> Option<DateTime<Tz>> {
-        if self.is_empty() {
-            return None;
-        }
-        if self.is_always_open() {
-            return Some(dt.clone() + Duration::weeks(52));
+        if self.flags != 0 {
+            return if self.flags == FLAG_ALWAYS_OPEN {
+                Some(dt.clone() + Duration::weeks(52))
+            } else {
+                None
+            };
         }
 
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
@@ -611,11 +1103,12 @@ impl OpenHours {
     /// Returns (is_currently_open, duration_until_next_state_change).
     #[inline(always)]
     pub fn next_dur<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> (bool, Duration) {
-        if self.is_empty() {
-            return (false, Duration::zero());
-        }
-        if self.is_always_open() {
-            return (true, Duration::days(365));
+        if self.flags != 0 {
+            return if self.flags == FLAG_ALWAYS_OPEN {
+                (true, Duration::days(365))
+            } else {
+                (false, Duration::zero())
+            };
         }
 
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
@@ -627,11 +1120,12 @@ impl OpenHours {
     /// Returns (is_currently_open, next_transition_timestamp).
     #[inline(always)]
     pub fn next_date<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> (bool, DateTime<Tz>) {
-        if self.is_empty() {
-            return (false, dt.clone());
-        }
-        if self.is_always_open() {
-            return (true, dt.clone() + Duration::days(365));
+        if self.flags != 0 {
+            return if self.flags == FLAG_ALWAYS_OPEN {
+                (true, dt.clone() + Duration::days(365))
+            } else {
+                (false, dt.clone())
+            };
         }
 
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
@@ -661,6 +1155,23 @@ impl OpenHours {
                 sub_nanos,
             ));
         }
+        if frac == 0 && sub_nanos == 0 {
+            let base = diff_min as i64 * 60 - sub_seconds;
+            if base >= 0 {
+                let secs = time.num_seconds_from_midnight() + base as u32;
+                let carry = secs / 86_400;
+                let tod = secs - carry * 86_400;
+                let date = naive.date();
+                let new_date = match carry {
+                    0 => date,
+                    1 => date.succ_opt()?,
+                    _ => date.checked_add_days(Days::new(carry as u64))?,
+                };
+                let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, 0)?;
+                let new_naive = NaiveDateTime::new(new_date, new_time);
+                return Some(from.timezone().from_utc_datetime(&new_naive));
+            }
+        }
         // `diff_min >= 1` for every caller, so the whole-second sum stays non-negative
         // and fits in `u32`; staying unsigned keeps the day split a cheap 32-bit mul-shift.
         let base = diff_min as i64 * 60 - sub_seconds;
@@ -686,6 +1197,39 @@ impl OpenHours {
         let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos)?;
         let new_naive = NaiveDateTime::new(new_date, new_time);
         Some(from.timezone().from_utc_datetime(&new_naive))
+    }
+
+    /// Week-minute for `dt`; same calendar/offset rules as
+    /// [`week_minute_and_sub_seconds`] without materializing the sub-minute parts.
+    #[inline(always)]
+    fn week_minute<Tz: TimeZone>(dt: &DateTime<Tz>) -> usize {
+        let naive = dt.naive_utc();
+        let date = naive.date();
+        if date.year() <= 1970 {
+            return Self::legacy_week_minute_and_sub_seconds(dt).0;
+        }
+        let tod = naive.time().num_seconds_from_midnight();
+        let dow = date.weekday().num_days_from_monday() as usize;
+        let offset = dt.offset().fix().local_minus_utc();
+        if offset == 0 {
+            return dow * 1440 + (tod / 60) as usize;
+        }
+        let mut local_tod = tod as i64 + offset as i64;
+        let mut dow = dow as i64;
+        if local_tod < 0 {
+            local_tod += 86_400;
+            dow -= 1;
+            if dow < 0 {
+                dow += 7;
+            }
+        } else if local_tod >= 86_400 {
+            local_tod -= 86_400;
+            dow += 1;
+            if dow >= 7 {
+                dow -= 7;
+            }
+        }
+        dow as usize * 1440 + (local_tod / 60) as usize
     }
 
     /// Week-minute plus sub-minute seconds for `dt`, using its local weekday and
@@ -745,16 +1289,50 @@ impl OpenHours {
 
     #[inline(always)]
     pub fn is_open_utc(&self, dt: &DateTime<chrono::Utc>) -> bool {
-        let (week_min, _, _) = Self::week_minute_and_sub_seconds(dt);
+        let week_min = Self::week_minute(dt);
+        let bm = self.bitmask();
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
-        unsafe { (*self.bitmask.get_unchecked(word) & mask) != 0 }
+        unsafe { (*bm.get_unchecked(word) & mask) != 0 }
     }
 
     #[inline(always)]
     fn get_week_minute_naive(weekday: Weekday, hour: u32, minute: u32) -> usize {
         let day_idx = weekday.num_days_from_monday() as usize; // Monday = 0 .. Sunday = 6
         day_idx * 1440 + (hour as usize) * 60 + (minute as usize)
+    }
+
+    /// Returns the lazily built per-minute open bitmask.
+    #[inline(always)]
+    fn bitmask(&self) -> &[u64] {
+        let p = self.bitmask.load(Ordering::Acquire);
+        if !p.is_null() {
+            return unsafe { std::slice::from_raw_parts(p.cast::<u64>(), BITMASK_WORDS) };
+        }
+        self.init_bitmask()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_bitmask(&self) -> &[u64] {
+        let mut bm = vec![0u64; BITMASK_WORDS];
+        for w in self.windows.as_slice() {
+            Self::apply_bit_range(&mut bm, w.start as usize, w.end as usize, true);
+        }
+        let boxed: Box<[u64; BITMASK_WORDS]> = bm.into_boxed_slice().try_into().unwrap();
+        let ptr = Box::into_raw(boxed);
+        match self.bitmask.compare_exchange(
+            std::ptr::null_mut(),
+            ptr,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => unsafe { std::slice::from_raw_parts(ptr.cast::<u64>(), BITMASK_WORDS) },
+            Err(existing) => {
+                unsafe { drop(Box::from_raw(ptr)) };
+                unsafe { std::slice::from_raw_parts(existing.cast::<u64>(), BITMASK_WORDS) }
+            }
+        }
     }
 
     /// Lazily builds and returns the packed per-minute successor table.
@@ -764,14 +1342,24 @@ impl OpenHours {
     /// lower-bound search plus the per-window arithmetic returned, including the
     /// week-boundary wrap for a window that ends at the week end while `windows[0]`
     /// starts at 0. Built on first query, so parse-only workloads never pay for it.
-    #[inline]
+    #[inline(always)]
     fn succ_table(&self) -> &[u16] {
-        self.succ.get_or_init(|| {
+        let p = self.succ.load(Ordering::Acquire);
+        if !p.is_null() {
+            return unsafe { std::slice::from_raw_parts(p.cast::<u16>(), MINUTES_PER_WEEK) };
+        }
+        self.init_succ_table()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_succ_table(&self) -> &[u16] {
+        let boxed: Box<[u16; MINUTES_PER_WEEK]> = (|| {
             let week = MINUTES_PER_WEEK;
-            let windows: &[TimeWindow] = &self.windows;
+            let windows: &[TimeWindow] = self.windows.as_slice();
             let n = windows.len();
             if n == 0 {
-                return vec![0u16; week].into_boxed_slice();
+                return vec![0u16; week].into_boxed_slice().try_into().unwrap();
             }
             let last_ends_at_week_end = windows[n - 1].end as usize == week;
             let first_starts_at_zero = windows[0].start == 0;
@@ -798,24 +1386,32 @@ impl OpenHours {
                     *slot = diff as u16;
                 }
             }
-            tbl.into_boxed_slice()
-        })
-        .as_ref()
+            tbl.into_boxed_slice().try_into().unwrap()
+        })();
+        let ptr = Box::into_raw(boxed);
+        match self.succ.compare_exchange(
+            std::ptr::null_mut(),
+            ptr,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), MINUTES_PER_WEEK) },
+            Err(existing) => {
+                unsafe { drop(Box::from_raw(ptr)) };
+                unsafe { std::slice::from_raw_parts(existing.cast::<u16>(), MINUTES_PER_WEEK) }
+            }
+        }
     }
 
     fn parse_core(expression: &str) -> Self {
-        // Accumulate open minutes directly into the week bitmask (158 words) instead of a
-        // one-byte-per-minute scratch array, so the per-parse cost scales with the number
-        // of rules rather than with MINUTES_PER_WEEK.
-        let mut bm = [0u64; BITMASK_WORDS];
+        // Apply each rule directly as union/subtraction of disjoint windows: the parse
+        // cost scales with the number of rules/windows, never with MINUTES_PER_WEEK.
+        let mut win_list = WindowBuf::new();
         let bytes = expression.as_bytes();
         let mut rule_start = 0;
 
         while rule_start < bytes.len() {
-            let mut rule_end = rule_start;
-            while rule_end < bytes.len() && bytes[rule_end] != b';' {
-                rule_end += 1;
-            }
+            let rule_end = Self::find_byte_swar(bytes, rule_start, b';');
             let rule_bytes = &bytes[rule_start..rule_end];
             rule_start = rule_end + 1;
 
@@ -824,100 +1420,59 @@ impl OpenHours {
                 continue;
             }
 
-            let is_off = Self::contains_ignore_case(trimmed, b"off")
-                || Self::contains_ignore_case(trimmed, b"closed");
-
-            let mut days = [0usize; 7];
-            let mut num_days = 0;
-            let mut intervals = [(0usize, 0usize); 16];
-            let mut num_intervals = 0;
+            let mut is_off = false;
+            let mut day_mask = 0u8;
+            let mut intervals = [(0u16, 0u16); 16];
+            let mut num_intervals = 0usize;
 
             if !Self::parse_rule_tokens_fast(
                 trimmed,
-                &mut days,
-                &mut num_days,
+                &mut is_off,
+                &mut day_mask,
                 &mut intervals,
                 &mut num_intervals,
             ) {
                 continue;
             }
 
-            if num_days == 0 && num_intervals == 0 {
+            if day_mask == 0 && num_intervals == 0 {
                 continue;
             }
-            if num_days == 0 {
-                for d in 0..7 {
-                    days[d] = d;
-                }
-                num_days = 7;
+            if day_mask == 0 {
+                day_mask = 0x7f;
             }
             if num_intervals == 0 {
                 intervals[0] = (0, 1440);
                 num_intervals = 1;
             }
 
-            for &day in &days[..num_days] {
+            let mut dm = day_mask;
+            while dm != 0 {
+                let day = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                let day_base = day * 1440;
                 for &(start, end) in &intervals[..num_intervals] {
-                    let start_min = day * 1440 + start;
+                    let (start, end) = (start as usize, end as usize);
+                    let start_min = day_base + start;
                     let (lo, hi) = if end > 1440 {
-                        (start_min, day * 1440 + end)
+                        (start_min, day_base + end)
                     } else if start > end {
                         (start_min, (day + 1) * 1440 + end)
                     } else {
-                        (start_min, day * 1440 + end)
+                        (start_min, day_base + end)
                     };
-                    Self::apply_minute_range(&mut bm, lo, hi, !is_off);
+                    win_list.apply_range(lo, hi, !is_off);
                 }
             }
         }
 
-        // Bake disjoint windows by scanning the bitmask one word at a time. Only words that
-        // straddle a window boundary are walked bit-by-bit; all-zero/all-one words are O(1).
-        let mut win_list: Vec<TimeWindow> = Vec::with_capacity(16);
-        let mut run_start = usize::MAX;
-        for (wi, &w) in bm.iter().enumerate() {
-            let base = wi << 6;
-            if w == 0 {
-                if run_start != usize::MAX {
-                    win_list.push(TimeWindow {
-                        start: run_start as u16,
-                        end: base as u16,
-                    });
-                    run_start = usize::MAX;
-                }
-            } else if w == !0u64 {
-                if run_start == usize::MAX {
-                    run_start = base;
-                }
-            } else {
-                let mut bit = 0usize;
-                while bit < 64 {
-                    if (w >> bit) & 1 != 0 {
-                        if run_start == usize::MAX {
-                            run_start = base + bit;
-                        }
-                    } else if run_start != usize::MAX {
-                        win_list.push(TimeWindow {
-                            start: run_start as u16,
-                            end: (base + bit) as u16,
-                        });
-                        run_start = usize::MAX;
-                    }
-                    bit += 1;
-                }
-            }
-        }
-        if run_start != usize::MAX {
-            win_list.push(TimeWindow {
-                start: run_start as u16,
-                end: MINUTES_PER_WEEK as u16,
-            });
-        }
-        let flags = if win_list.is_empty() {
+        let windows = win_list.finish();
+        let wslice = windows.as_slice();
+        let flags = if wslice.is_empty() {
             FLAG_EMPTY
-        } else if win_list.len() == 1
-            && win_list[0].start == 0
-            && win_list[0].end == MINUTES_PER_WEEK as u16
+        } else if wslice.len() == 1
+            && wslice[0].start == 0
+            && wslice[0].end == MINUTES_PER_WEEK as u16
         {
             FLAG_ALWAYS_OPEN
         } else {
@@ -925,34 +1480,18 @@ impl OpenHours {
         };
         OpenHours {
             inner: Arc::new(OpenHoursInner {
-                raw: Box::from(expression),
-                windows: win_list.into_boxed_slice(),
-                bitmask: bm,
-                succ: OnceLock::new(),
+                raw: RawStr::from_str(expression),
+                windows,
+                bitmask: AtomicPtr::new(std::ptr::null_mut()),
+                succ: AtomicPtr::new(std::ptr::null_mut()),
                 flags,
             }),
         }
     }
 
-    /// Applies `value` to minute range `[lo, hi)`, wrapping around the week boundary.
-    #[inline(always)]
-    fn apply_minute_range(bm: &mut [u64; BITMASK_WORDS], lo: usize, hi: usize, value: bool) {
-        if lo >= hi {
-            return;
-        }
-        let n = hi - lo; // always < MINUTES_PER_WEEK by construction
-        let lo_wrapped = lo % MINUTES_PER_WEEK;
-        if lo_wrapped + n <= MINUTES_PER_WEEK {
-            Self::apply_bit_range(bm, lo_wrapped, lo_wrapped + n, value);
-        } else {
-            Self::apply_bit_range(bm, lo_wrapped, MINUTES_PER_WEEK, value);
-            Self::apply_bit_range(bm, 0, lo_wrapped + n - MINUTES_PER_WEEK, value);
-        }
-    }
-
     /// Sets or clears every bit in `[lo, hi)`; `hi <= MINUTES_PER_WEEK`.
     #[inline]
-    fn apply_bit_range(bm: &mut [u64; BITMASK_WORDS], lo: usize, hi: usize, value: bool) {
+    fn apply_bit_range(bm: &mut [u64], lo: usize, hi: usize, value: bool) {
         if lo >= hi {
             return;
         }
@@ -1027,6 +1566,28 @@ impl OpenHours {
         s.trim_ascii()
     }
 
+    /// Finds the first occurrence of `needle` at or after `from` using SWAR word scans.
+    #[inline(always)]
+    fn find_byte_swar(bytes: &[u8], from: usize, needle: u8) -> usize {
+        let n = bytes.len();
+        let rep = (needle as u64) * 0x0101_0101_0101_0101;
+        let mut i = from;
+        while i + 8 <= n {
+            let word = unsafe { (bytes.as_ptr().add(i) as *const u64).read_unaligned() } ^ rep;
+            let zero = word.wrapping_sub(0x0101_0101_0101_0101)
+                & !word
+                & 0x8080_8080_8080_8080;
+            if zero != 0 {
+                return i + (zero.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+        while i < n && bytes[i] != needle {
+            i += 1;
+        }
+        i
+    }
+
     #[inline(always)]
     fn trim_ascii_slice(bytes: &[u8]) -> &[u8] {
         let mut start = 0;
@@ -1040,26 +1601,11 @@ impl OpenHours {
         &bytes[start..end]
     }
 
-    #[inline(always)]
-    fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-        if needle.is_empty() {
-            return true;
-        }
-        if haystack.len() < needle.len() {
-            return false;
-        }
-        haystack.windows(needle.len()).any(|w| {
-            w.iter()
-                .zip(needle.iter())
-                .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-        })
-    }
-
     fn parse_rule_tokens_fast(
         rule: &[u8],
-        days: &mut [usize; 7],
-        num_days: &mut usize,
-        intervals: &mut [(usize, usize); 16],
+        is_off: &mut bool,
+        day_mask: &mut u8,
+        intervals: &mut [(u16, u16); 16],
         num_intervals: &mut usize,
     ) -> bool {
         let mut i = 0;
@@ -1080,6 +1626,7 @@ impl OpenHours {
             }
 
             if token.eq_ignore_ascii_case(b"off") || token.eq_ignore_ascii_case(b"closed") {
+                *is_off = true;
                 continue;
             }
 
@@ -1089,7 +1636,7 @@ impl OpenHours {
                     return false;
                 }
             } else if first_char.is_ascii_alphabetic() {
-                if !Self::parse_days_fast(token, days, num_days) {
+                if !Self::parse_days_fast(token, day_mask) {
                     return false;
                 }
             } else {
@@ -1099,7 +1646,7 @@ impl OpenHours {
         true
     }
 
-    fn parse_days_fast(token: &[u8], days: &mut [usize; 7], num_days: &mut usize) -> bool {
+    fn parse_days_fast(token: &[u8], day_mask: &mut u8) -> bool {
         for part in token.split(|&b| b == b',') {
             let p = Self::trim_ascii_slice(part);
             if p.is_empty() {
@@ -1115,21 +1662,16 @@ impl OpenHours {
                     if d2 < d1 {
                         d2 += 7;
                     }
-                    for d in d1..=d2 {
-                        let actual = d % 7;
-                        if !days[..*num_days].contains(&actual) && *num_days < 7 {
-                            days[*num_days] = actual;
-                            *num_days += 1;
-                        }
+                    let mut d = d1;
+                    while d <= d2 {
+                        *day_mask |= 1 << (d % 7);
+                        d += 1;
                     }
                 } else {
                     return false;
                 }
             } else if let Some(d) = Self::parse_day_fast(p) {
-                if !days[..*num_days].contains(&d) && *num_days < 7 {
-                    days[*num_days] = d;
-                    *num_days += 1;
-                }
+                *day_mask |= 1 << d;
             } else {
                 return false;
             }
@@ -1159,7 +1701,7 @@ impl OpenHours {
 
     fn parse_time_intervals_fast(
         token: &[u8],
-        intervals: &mut [(usize, usize); 16],
+        intervals: &mut [(u16, u16); 16],
         num_intervals: &mut usize,
     ) -> bool {
         for part in token.split(|&b| b == b',') {
@@ -1171,7 +1713,7 @@ impl OpenHours {
             if p.ends_with(b"+") {
                 if let Some(start) = Self::parse_minute_of_day_fast(&p[..p.len() - 1]) {
                     if *num_intervals < 16 {
-                        intervals[*num_intervals] = (start, 1440);
+                        intervals[*num_intervals] = (start as u16, 1440);
                         *num_intervals += 1;
                     }
                 } else {
@@ -1188,7 +1730,7 @@ impl OpenHours {
                         end += 1440;
                     }
                     if *num_intervals < 16 {
-                        intervals[*num_intervals] = (start, end);
+                        intervals[*num_intervals] = (start as u16, end as u16);
                         *num_intervals += 1;
                     }
                 } else {
@@ -1204,6 +1746,22 @@ impl OpenHours {
     #[inline(always)]
     fn parse_minute_of_day_fast(time: &[u8]) -> Option<usize> {
         let trimmed = Self::trim_ascii_slice(time);
+        // The overwhelmingly common `HH:MM` form: five bytes, digits around a colon.
+        if let [h1, h2, b':', m1, m2] = trimmed {
+            let h1 = h1.wrapping_sub(b'0');
+            let h2 = h2.wrapping_sub(b'0');
+            let m1 = m1.wrapping_sub(b'0');
+            let m2 = m2.wrapping_sub(b'0');
+            if h1 < 10 && h2 < 10 && m1 < 10 && m2 < 10 {
+                let h = (h1 * 10 + h2) as usize;
+                let m = (m1 * 10 + m2) as usize;
+                return if h <= 24 && m < 60 {
+                    Some(h * 60 + m)
+                } else {
+                    None
+                };
+            }
+        }
         let colon_idx = trimmed.iter().position(|&b| b == b':')?;
         let h = Self::parse_u32_fast(&trimmed[..colon_idx])? as usize;
         let m = Self::parse_u32_fast(&trimmed[colon_idx + 1..])? as usize;
@@ -1241,7 +1799,7 @@ impl FromStr for OpenHours {
 
 impl fmt::Display for OpenHours {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.raw)
+        write!(f, "{}", self.raw.as_str())
     }
 }
 
@@ -1250,7 +1808,7 @@ impl Serialize for OpenHours {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.raw)
+        serializer.serialize_str(self.raw.as_str())
     }
 }
 
