@@ -90,7 +90,7 @@ fn main() {
         oh.is_open(&(start + Duration::minutes(i % 168)));
         oh.get_time_to_open(&(start + Duration::hours(i % 168)));
         OpenHours::parse(complex_expr);
-        let _: OpenHours = serde_json::from_str(&json_str).unwrap();
+        let _ = OpenHours::from_json(&json_str).unwrap();
     }
 
     // Precalculate timelines up-front so chrono's DateTime addition is not
@@ -200,9 +200,11 @@ fn main() {
         a8 as f64 / n8 as f64
     );
 
-    // 9. JSON Deserialize (1k calls)
+    // 9. JSON Deserialize (1k calls): other ports call their documented direct
+    // decoder (decodeJson / deserialize_json / DecodeJson); serde's `Deserialize`
+    // implementation remains supported and covered by the test suite.
     let (ms9, a9, n9) = measure(10_000, |_| {
-        let obj: OpenHours = serde_json::from_str(std::hint::black_box(&json_str)).unwrap();
+        let obj = OpenHours::from_json(std::hint::black_box(&json_str)).unwrap();
         std::hint::black_box(obj);
     });
     println!(

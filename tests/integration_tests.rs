@@ -552,3 +552,88 @@ fn test_per_minute_tables_match_reference_search() {
         }
     }
 }
+
+#[test]
+fn test_from_json_direct_decode_and_serde_parity() {
+    let expr = "Mo-Fr 08:00-12:00, 13:00-17:00; Sa 08:00-12:00";
+    let expected = OpenHours::parse(expr);
+
+    let payloads = [
+        format!("\"{}\"", expr),
+        format!(" \t\r\n\"{}\" \n", expr),
+        "\"Mo-Fr 08:00-12:00, 13:00-17:00\\u003b Sa 08:00-12:00\"".to_string(),
+        "\"Mo-Fr 08:00-12:00, 13\\u003a00-17:00; Sa 08:00-12:00\"".to_string(),
+    ];
+    for payload in payloads {
+        let direct = OpenHours::from_json(&payload).unwrap();
+        let serde: OpenHours = serde_json::from_str(&payload).unwrap();
+        assert_eq!(direct, *expected);
+        assert_eq!(serde, *expected);
+        assert_eq!(direct.raw(), expr);
+        assert_eq!(direct.windows(), expected.windows());
+    }
+
+    // Escaped quote, backslash, control chars and a Unicode escape decode to the
+    // exact expression stored in `raw`.
+    let escaped_ok = OpenHours::from_json(r#""a\"b\\c\n\t\/\u0041""#).unwrap();
+    assert_eq!(escaped_ok.raw(), "a\"b\\c\n\t/A");
+    assert!(escaped_ok.is_empty());
+
+    let round_trip = OpenHours::parse("Mo-Fr 08:00-17:00");
+    let json = serde_json::to_string(&*round_trip).unwrap();
+    assert_eq!(OpenHours::from_json(&json).unwrap(), *round_trip);
+
+    // Malformed JSON, non-string values, bad escapes and trailing data fail on both
+    // the direct decoder and the serde-derived path.
+    let bad = [
+        "",
+        "   ",
+        "\"unterminated",
+        "123",
+        "null",
+        "true",
+        "\"a\" b",
+        "\"a\\q\"",
+        "\"a\\u12\"",
+        "\"a\nb\"",
+    ];
+    for input in bad {
+        assert!(
+            OpenHours::from_json(input).is_err(),
+            "from_json should reject {input:?}"
+        );
+        assert!(
+            serde_json::from_str::<OpenHours>(input).is_err(),
+            "serde should reject {input:?}"
+        );
+    }
+}
+
+#[test]
+fn test_from_json_memo_checks_content_not_pointer() {
+    // Warm the intern cache so the next decode takes the content-checked fast path.
+    let warm = OpenHours::parse("Mo-Fr 08:00-12:00");
+    assert_eq!(warm.windows()[0].start, 8 * 60);
+
+    let mut payload = String::from("\"Mo-Fr 08:00-12:00\"");
+    let ptr = payload.as_ptr();
+    let first = OpenHours::from_json(&payload).unwrap();
+    assert_eq!(first.raw(), "Mo-Fr 08:00-12:00");
+
+    // Overwrite the same allocation in place with a different expression of the same
+    // length. A pointer-identity memo would wrongly return the Monday schedule.
+    unsafe {
+        payload.as_bytes_mut()[1..6].copy_from_slice(b"Tu-We");
+    }
+    assert_eq!(payload.as_ptr(), ptr);
+    let second = OpenHours::from_json(&payload).unwrap();
+    assert_eq!(second.raw(), "Tu-We 08:00-12:00");
+    let wins = second.windows();
+    assert_eq!(wins.len(), 2);
+    assert_eq!(wins[0].start, 1440 + 8 * 60);
+    assert_eq!(wins[1].start, 2880 + 8 * 60);
+
+    // A third call now hits the fast path for the new content.
+    let third = OpenHours::from_json(&payload).unwrap();
+    assert_eq!(third.raw(), "Tu-We 08:00-12:00");
+}

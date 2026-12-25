@@ -1,32 +1,34 @@
 use chrono::{
-    Datelike, DateTime, Days, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike,
-    Weekday,
+    Datelike, DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike, Weekday,
 };
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::mem::ManuallyDrop;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 pub const MINUTES_PER_WEEK: usize = 7 * 24 * 60; // 10,080
 pub const BITMASK_WORDS: usize = (MINUTES_PER_WEEK + 63) / 64; // 158
 
-/// Precomputed flags on [`OpenHoursInner`] so the empty / 24-7 guards are a single
-/// byte test instead of chasing the `windows` slice.
-const FLAG_EMPTY: u8 = 1;
-const FLAG_ALWAYS_OPEN: u8 = 2;
+/// Precomputed flags stored in [`OpenHoursInner::wmeta`] so the empty / 24-7 guards
+/// are a single byte test instead of chasing the `windows` slice.
+const FLAG_EMPTY: u8 = 0x20;
+const FLAG_ALWAYS_OPEN: u8 = 0x40;
+const FLAG_MASK: u8 = FLAG_EMPTY | FLAG_ALWAYS_OPEN;
 
 /// `OpenHoursInner::state` bits. Owned payloads (only reachable through handles, not the
 /// intern pool) defer their first lazy-table query to a direct window scan so one-shot
 /// `parse_uncached` callers do not pay to materialize week-sized tables; a second query
-/// builds the table as usual.
+/// builds the table as usual. `STATE_JSON_PLAIN` records that the stored expression can
+/// be embedded directly between quotes in JSON without escaping, which lets the direct
+/// JSON decoder accept a content-matched cache hit without rescanning the bytes.
 const STATE_OWNED: u8 = 1;
 const STATE_BITMASK_USED: u8 = 2;
 const STATE_TABLE_USED: u8 = 4;
+const STATE_JSON_PLAIN: u8 = 8;
 
 /// High bit of a packed query-table entry: set when the week-minute is open.
 const OPEN_FLAG: u64 = 1 << 63;
@@ -147,7 +149,7 @@ static ALWAYS_OPEN_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
     }
     let bm_arr: Box<[u64; BITMASK_WORDS]> = bm.into_boxed_slice().try_into().unwrap();
     let bm_ptr = Box::into_raw(bm_arr);
-    let (windows, wmeta) = Windows::from_inline(
+    let (windows, mut wmeta) = Windows::from_inline(
         [
             TimeWindow {
                 start: 0,
@@ -157,18 +159,17 @@ static ALWAYS_OPEN_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
             TimeWindow { start: 0, end: 0 },
             TimeWindow { start: 0, end: 0 },
             TimeWindow { start: 0, end: 0 },
-            TimeWindow { start: 0, end: 0 },
         ],
         1,
     );
+    wmeta |= FLAG_ALWAYS_OPEN;
     Arc::new(OpenHoursInner {
         raw: RawStr::from_str("24/7"),
         windows,
         wmeta,
         bitmask: AtomicPtr::new(bm_ptr),
         succ: AtomicPtr::new(std::ptr::null_mut()),
-        flags: FLAG_ALWAYS_OPEN,
-        state: AtomicU8::new(0),
+        state: AtomicU8::new(STATE_JSON_PLAIN),
     })
 });
 
@@ -180,16 +181,16 @@ static EMPTY_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
     let bm_arr: Box<[u64; BITMASK_WORDS]> =
         vec![0u64; BITMASK_WORDS].into_boxed_slice().try_into().unwrap();
     let bm_ptr = Box::into_raw(bm_arr);
-    let (windows, wmeta) =
+    let (windows, mut wmeta) =
         Windows::from_inline([TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS], 0);
+    wmeta |= FLAG_EMPTY;
     Arc::new(OpenHoursInner {
         raw: RawStr::from_str(""),
         windows,
         wmeta,
         bitmask: AtomicPtr::new(bm_ptr),
         succ: AtomicPtr::new(std::ptr::null_mut()),
-        flags: FLAG_EMPTY,
-        state: AtomicU8::new(0),
+        state: AtomicU8::new(STATE_JSON_PLAIN),
     })
 });
 
@@ -204,17 +205,18 @@ pub struct TimeWindow {
 }
 
 /// Bytes in the stored expression's self-describing small-string buffer: either up
-/// to 19 inline bytes plus a trailing length byte, or a heap `(ptr, len)` pair plus
-/// a `RAW_HEAP` tag. Keeping it 20 bytes lets `OpenHoursInner` fit in 64 bytes
-/// (80 with the `Arc` header) while still storing typical expressions inline.
-const RAW_DATA: usize = 20;
+/// to 17 inline bytes plus a trailing length byte, or a heap `(ptr, len)` pair plus
+/// a `RAW_HEAP` tag. Keeping it 18 bytes, with 5 inline windows and a single-byte
+/// metadata word, makes `OpenHoursInner` exactly 56 bytes so an owned uncached
+/// payload plus its one-word refcount fits one 64-byte allocation.
+const RAW_DATA: usize = 18;
 const INLINE_RAW: usize = RAW_DATA - 1;
 const RAW_HEAP: u8 = u8::MAX;
-const INLINE_WINDOWS: usize = 6;
+const INLINE_WINDOWS: usize = 5;
 
-/// Small-string optimization for the stored expression: schedules up to 19 bytes
-/// (the common single-rule case) live inline in the `Arc` payload, avoiding a
-/// separate heap allocation and an extra pointer chase on cache hits.
+/// Small-string optimization for the stored expression: schedules up to 17 bytes
+/// (the common single-rule case) live inline in the payload, avoiding a separate
+/// heap allocation and an extra pointer chase on cache hits.
 ///
 /// The last byte tags the layout (inline length or `RAW_HEAP`) so the cache hit path
 /// needs no separate length field or enum tag; long expressions store their heap
@@ -319,23 +321,24 @@ impl PartialEq for RawStr {
 }
 impl Eq for RawStr {}
 
-/// Small-vector storage for the baked disjoint windows. Up to 6 windows (covers
-/// typical daily schedules) live inline in the `Arc` payload; larger schedules
-/// spill to a boxed slice.
+/// Small-vector storage for the baked disjoint windows. Up to 5 windows (covers
+/// typical daily schedules, including a full Monday-Friday range) live inline in the
+/// payload; larger schedules spill to a boxed slice.
 ///
-/// The inline payload and the heap fat pointer share a 24-byte union; a tag byte
-/// kept beside it in `OpenHoursInner` selects the variant (and holds the inline
-/// length). This avoids the enum-discriminant padding a `Box` variant would otherwise
-/// force on every schedule object.
+/// The inline payload and the thin `(ptr, len)` heap descriptor share a 20-byte,
+/// 2-byte-aligned union (the heap descriptor is stored as raw bytes so its 8-byte
+/// pointer does not force the union up to 24 bytes). A metadata byte kept beside it
+/// in `OpenHoursInner` holds the inline length, heap marker and the empty/24-7 flags.
 #[repr(C)]
 union WindowsData {
     inline: [TimeWindow; INLINE_WINDOWS],
-    heap: ManuallyDrop<Box<[TimeWindow]>>,
+    heap: [u8; 10],
 }
 
-/// Heap variant marker in a windows meta byte; low bits are the inline window count
-/// (0..=INLINE_WINDOWS).
+/// Heap variant marker in the windows metadata byte; bits 0..=3 hold the inline
+/// window count, and higher bits hold [`FLAG_EMPTY`] / [`FLAG_ALWAYS_OPEN`].
 const WINDOWS_HEAP: u8 = 0x10;
+const WINDOWS_COUNT_MASK: u8 = 0x0f;
 
 struct Windows {
     data: WindowsData,
@@ -350,16 +353,33 @@ impl Windows {
 
     #[inline(always)]
     fn from_heap(windows: Box<[TimeWindow]>) -> (Self, u8) {
-        (Windows { data: WindowsData { heap: ManuallyDrop::new(windows) } }, WINDOWS_HEAP)
+        let len = windows.len();
+        debug_assert!(len <= u16::MAX as usize);
+        let ptr = Box::into_raw(windows) as *mut TimeWindow;
+        let mut heap = [0u8; 10];
+        heap[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
+        heap[8..].copy_from_slice(&(len as u16).to_ne_bytes());
+        (Windows { data: WindowsData { heap } }, WINDOWS_HEAP)
+    }
+
+    #[inline(always)]
+    fn heap_ptr(&self) -> *mut TimeWindow {
+        let heap = unsafe { self.data.heap };
+        usize::from_ne_bytes(heap[..8].try_into().unwrap()) as *mut TimeWindow
+    }
+
+    #[inline(always)]
+    fn heap_len(&self) -> usize {
+        let heap = unsafe { self.data.heap };
+        u16::from_ne_bytes(heap[8..].try_into().unwrap()) as usize
     }
 
     #[inline(always)]
     fn as_slice(&self, meta: u8) -> &[TimeWindow] {
         if meta & WINDOWS_HEAP != 0 {
-            let heap = unsafe { &self.data.heap };
-            &**heap
+            unsafe { std::slice::from_raw_parts(self.heap_ptr(), self.heap_len()) }
         } else {
-            unsafe { &self.data.inline[..(meta & !WINDOWS_HEAP) as usize] }
+            unsafe { &self.data.inline[..(meta & WINDOWS_COUNT_MASK) as usize] }
         }
     }
 
@@ -367,7 +387,10 @@ impl Windows {
     #[inline(always)]
     unsafe fn free(&mut self, meta: u8) {
         if meta & WINDOWS_HEAP != 0 {
-            unsafe { ManuallyDrop::drop(&mut self.data.heap) };
+            let ptr = self.heap_ptr();
+            let len = self.heap_len();
+            let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+            unsafe { drop(Box::from_raw(slice)) };
         }
     }
 }
@@ -519,7 +542,7 @@ impl WindowBuf {
     }
 
     /// Unions `[l, h)` (linear, `l < h <= MINUTES_PER_WEEK`) into the sorted window list.
-    #[inline]
+    #[inline(always)]
     fn add_range(&mut self, l: usize, h: usize) {
         let (l, h) = (l as u16, h as u16);
         if let Some(v) = &mut self.spill {
@@ -686,14 +709,13 @@ impl WindowBuf {
 pub struct OpenHoursInner {
     raw: RawStr,
     windows: Windows,
-    /// Encodes the `Windows` variant and inline window count (see [`WINDOWS_HEAP`]).
+    /// Encodes the `Windows` variant, inline window count, and the `FLAG_EMPTY` /
+    /// `FLAG_ALWAYS_OPEN` bits (see [`WINDOWS_HEAP`], [`FLAG_MASK`]).
     wmeta: u8,
-    /// `FLAG_EMPTY` / `FLAG_ALWAYS_OPEN`, derived from `windows` at construction.
-    flags: u8,
     /// Bit flags ([`STATE_OWNED`], first-query markers). True `STATE_OWNED` means handles
-    /// own a strong `Arc` reference to this payload (`parse_uncached`); interned/static
-    /// payloads are kept alive by the pool, so their handles are plain non-owning
-    /// pointers and cloning or dropping them is free.
+    /// own an atomic refcount allocation wrapping this payload (`parse_uncached`);
+    /// interned/static payloads are kept alive by the pool, so their handles are plain
+    /// non-owning pointers and cloning or dropping them is free.
     state: AtomicU8,
     /// Lazily built per-minute open bitmask. It is a pure function of `windows`, so
     /// parse-only workloads never allocate or populate it. The pointer is null until
@@ -712,7 +734,7 @@ impl fmt::Debug for OpenHoursInner {
         f.debug_struct("OpenHoursInner")
             .field("raw", &self.raw.as_str())
             .field("windows", &self.windows.as_slice(self.wmeta))
-            .field("flags", &self.flags)
+            .field("flags", &(self.wmeta & FLAG_MASK))
             .finish()
     }
 }
@@ -757,15 +779,25 @@ impl std::hash::Hash for OpenHoursInner {
 /// Handles produced by interning ([`parse_owned`](Self::parse_owned) and `Deserialize`)
 /// are plain copied pointers into the intern pool: cloning or dropping them needs no
 /// atomic refcount traffic. Uncached values (`parse_uncached`) point at a payload marked
-/// `owned`, which holds a strong `Arc` reference. Field access transparently dereferences
-/// into [`OpenHoursInner`].
+/// `owned`, which is wrapped together with a single atomic reference count in one
+/// allocation. Field access transparently dereferences into [`OpenHoursInner`].
 pub struct OpenHours {
     inner: *const OpenHoursInner,
 }
 
+/// Allocation owned by handles returned from `parse_uncached` (and `FromStr`). The
+/// payload is first so its pointer doubles as the `OpenHours::inner` handle; a single
+/// `AtomicUsize` refcount replaces a full `Arc` header, keeping the allocation at 64
+/// bytes for the common 5-window, inline-expression schedule.
+#[repr(C)]
+struct OwnedInner {
+    inner: OpenHoursInner,
+    refs: AtomicUsize,
+}
+
 // SAFETY: `OpenHoursInner` is immutable after construction (the lazy tables are
 // synchronized with atomics). Interned handles point at pool/static payloads that live
-// forever; owned handles hold a strong `Arc` reference counted atomically.
+// forever; owned handles hold an atomic refcount wrapping the payload.
 unsafe impl Send for OpenHours {}
 unsafe impl Sync for OpenHours {}
 
@@ -776,11 +808,21 @@ impl OpenHours {
     }
 
     #[inline(always)]
-    fn owned_from_arc(arc: Arc<OpenHoursInner>) -> Self {
-        debug_assert!(unsafe { (*Arc::as_ptr(&arc)).state.load(Ordering::Relaxed) & STATE_OWNED != 0 });
+    fn owned_from_inner(inner: OpenHoursInner) -> Self {
+        debug_assert!(inner.state.load(Ordering::Relaxed) & STATE_OWNED != 0);
+        let raw = Box::into_raw(Box::new(OwnedInner {
+            inner,
+            refs: AtomicUsize::new(1),
+        }));
         OpenHours {
-            inner: Arc::into_raw(arc),
+            inner: unsafe { std::ptr::addr_of!((*raw).inner) },
         }
+    }
+
+    #[inline(always)]
+    fn owned_ptr(&self) -> *mut OwnedInner {
+        debug_assert_eq!(std::mem::offset_of!(OwnedInner, inner), 0);
+        self.inner as *mut OwnedInner
     }
 
     #[inline(always)]
@@ -798,7 +840,7 @@ impl Clone for OpenHours {
     #[inline(always)]
     fn clone(&self) -> Self {
         if self.is_owned() {
-            unsafe { Arc::increment_strong_count(self.inner) };
+            unsafe { (*self.owned_ptr()).refs.fetch_add(1, Ordering::Relaxed) };
         }
         OpenHours { inner: self.inner }
     }
@@ -808,7 +850,12 @@ impl Drop for OpenHours {
     #[inline(always)]
     fn drop(&mut self) {
         if self.is_owned() {
-            unsafe { Arc::decrement_strong_count(self.inner) };
+            unsafe {
+                let p = self.owned_ptr();
+                if (*p).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    drop(Box::from_raw(p));
+                }
+            }
         }
     }
 }
@@ -893,7 +940,7 @@ impl OpenHours {
             }
         }
 
-        let parsed = Self::parse_core(trimmed, false);
+        let parsed = Arc::new(Self::parse_core(trimmed, false));
         let mut pool = INTERN_POOL.write();
         if let Some(entry) = pool.get(trimmed) {
             let interned = &*entry.interned as *const Interned;
@@ -967,7 +1014,7 @@ impl OpenHours {
             }
         }
 
-        let parsed = Self::parse_core(trimmed, false);
+        let parsed = Arc::new(Self::parse_core(trimmed, false));
         let mut pool = INTERN_POOL.write();
         if let Some(entry) = pool.get(trimmed) {
             let interned = &*entry.interned as *const Interned;
@@ -994,6 +1041,48 @@ impl OpenHours {
         OpenHours::interned(inner_ptr)
     }
 
+    /// Decodes a JSON string payload (for example `"\"Mo-Fr 08:00-17:00\""`) directly
+    /// into an [`OpenHours`] handle, bypassing serde's generic deserialization path.
+    ///
+    /// This is the direct decoder equivalent to Java's `decodeJson` / C++'s
+    /// `deserialize_json`. Repeated escape-free quoted expressions are validated by a
+    /// single content comparison against the intern cache's stored expression bytes
+    /// (never by pointer identity), so reusing a mutable buffer with different content
+    /// always decodes the new expression. Escaped strings, surrounding JSON whitespace
+    /// and malformed payloads take the cold path, which validates/decodes through
+    /// `serde_json` and then interns the resulting expression; malformed JSON,
+    /// non-string values and invalid escapes return an error just like
+    /// `serde_json::from_str::<OpenHours>`.
+    ///
+    /// The standard `serde` [`Deserialize`] implementation remains available and
+    /// shares the same intern cache.
+    #[inline(always)]
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        let bytes = json.as_bytes();
+        let n = bytes.len();
+        if n >= 2 && bytes[0] == b'"' && bytes[n - 1] == b'"' {
+            let p = L1_INNER_CACHE.load(Ordering::Acquire);
+            if !p.is_null() {
+                let inner = unsafe { &*p };
+                if inner.state.load(Ordering::Relaxed) & STATE_JSON_PLAIN != 0
+                    && inner.raw.eq_bytes(&bytes[1..n - 1])
+                {
+                    return Ok(Self::interned(p));
+                }
+            }
+        }
+        Self::from_json_slow(json)
+    }
+
+    /// Cold path for [`from_json`](Self::from_json): full JSON validation/unescaping
+    /// followed by the cached owned-parse path.
+    #[cold]
+    #[inline(never)]
+    fn from_json_slow(json: &str) -> Result<Self, serde_json::Error> {
+        let decoded: String = serde_json::from_str(json)?;
+        Ok(Self::parse_owned(&decoded))
+    }
+
     /// Parse without consulting or populating the intern cache.
     pub fn parse_uncached(expression: &str) -> Self {
         let trimmed = Self::trim_ascii_str(expression);
@@ -1003,7 +1092,7 @@ impl OpenHours {
         if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
             return Self::interned_static(&ALWAYS_OPEN_INNER);
         }
-        Self::owned_from_arc(Self::parse_core(trimmed, true))
+        Self::owned_from_inner(Self::parse_core(trimmed, true))
     }
 
     /// Reconstructs an owned `Arc<OpenHours>` from a pool-owned pointer. The intern pool
@@ -1196,13 +1285,13 @@ impl OpenHours {
     /// Returns true if the schedule is 24/7.
     #[inline(always)]
     pub fn is_always_open(&self) -> bool {
-        self.flags & FLAG_ALWAYS_OPEN != 0
+        self.wmeta & FLAG_ALWAYS_OPEN != 0
     }
 
     /// Returns true if the schedule is completely closed / empty.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.flags & FLAG_EMPTY != 0
+        self.wmeta & FLAG_EMPTY != 0
     }
 
     /// Ultra-fast $O(1)$ scalar hardware bit testing using 64-bit integer timestamp math.
@@ -1253,7 +1342,13 @@ impl OpenHours {
     fn defer_first_table(&self, marker: u8) -> bool {
         let st = self.state.load(Ordering::Relaxed);
         if st & STATE_OWNED != 0 && st & marker == 0 {
-            return self.state.fetch_or(marker, Ordering::Relaxed) & marker == 0;
+            // Markers are pure performance hints (the window-scan fallback is always
+            // correct). A plain relaxed store avoids an atomic RMW on every one-shot
+            // `parse_uncached` query; if racing first queries overwrite each other's
+            // marker, both simply take the window-scan path and the table can still be
+            // built by any later query that observes the marker as set.
+            self.state.store(st | marker, Ordering::Relaxed);
+            return true;
         }
         false
     }
@@ -1273,8 +1368,9 @@ impl OpenHours {
     /// Returns the duration until the next opening window (one lazy table load).
     #[inline(always)]
     pub fn get_time_to_open<Tz: TimeZone>(&self, from: &DateTime<Tz>) -> Option<Duration> {
-        if self.flags != 0 {
-            return if self.flags == FLAG_ALWAYS_OPEN {
+        let flags = self.wmeta & FLAG_MASK;
+        if flags != 0 {
+            return if flags == FLAG_ALWAYS_OPEN {
                 Some(Duration::zero())
             } else {
                 None
@@ -1339,7 +1435,8 @@ impl OpenHours {
         from: &DateTime<Tz>,
         required: Duration,
     ) -> Option<(usize, i64, i64)> {
-        if self.is_empty() {
+        let flags = self.wmeta & FLAG_MASK;
+        if flags == FLAG_EMPTY {
             return None;
         }
         let req_secs = required.num_seconds();
@@ -1364,7 +1461,7 @@ impl OpenHours {
             }
         }
 
-        if self.is_always_open() {
+        if flags == FLAG_ALWAYS_OPEN {
             return Some((0, 0, 0));
         }
 
@@ -1532,8 +1629,9 @@ impl OpenHours {
     /// Returns the end timestamp of the current open shift.
     #[inline(always)]
     pub fn get_current_shift_end<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> Option<DateTime<Tz>> {
-        if self.flags != 0 {
-            return if self.flags == FLAG_ALWAYS_OPEN {
+        let flags = self.wmeta & FLAG_MASK;
+        if flags != 0 {
+            return if flags == FLAG_ALWAYS_OPEN {
                 Some(dt.clone() + Duration::weeks(52))
             } else {
                 None
@@ -1551,8 +1649,9 @@ impl OpenHours {
     /// Returns (is_currently_open, duration_until_next_state_change).
     #[inline(always)]
     pub fn next_dur<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> (bool, Duration) {
-        if self.flags != 0 {
-            return if self.flags == FLAG_ALWAYS_OPEN {
+        let flags = self.wmeta & FLAG_MASK;
+        if flags != 0 {
+            return if flags == FLAG_ALWAYS_OPEN {
                 (true, Duration::days(365))
             } else {
                 (false, Duration::zero())
@@ -1568,8 +1667,9 @@ impl OpenHours {
     /// Returns (is_currently_open, next_transition_timestamp).
     #[inline(always)]
     pub fn next_date<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> (bool, DateTime<Tz>) {
-        if self.flags != 0 {
-            return if self.flags == FLAG_ALWAYS_OPEN {
+        let flags = self.wmeta & FLAG_MASK;
+        if flags != 0 {
+            return if flags == FLAG_ALWAYS_OPEN {
                 (true, dt.clone() + Duration::days(365))
             } else {
                 (false, dt.clone())
@@ -1621,22 +1721,33 @@ impl OpenHours {
         let naive = from.naive_utc();
         let time = naive.time();
         let frac = time.nanosecond();
+        debug_assert!(diff_min >= 1);
         if frac == 0 && sub_nanos == 0 {
+            // `diff_min >= 1` and `sub_seconds < 60`, so `base >= 1`: the sum stays
+            // positive and `secs` cannot wrap.
             let base = diff_min as i64 * 60 - sub_seconds;
-            if base >= 0 {
-                let secs = time.num_seconds_from_midnight() + base as u32;
-                let carry = secs / 86_400;
-                let tod = secs - carry * 86_400;
-                let date = naive.date();
-                let new_date = match carry {
-                    0 => date,
-                    1 => date.succ_opt()?,
-                    _ => date.checked_add_days(Days::new(carry as u64))?,
-                };
-                let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, 0)?;
-                let new_naive = NaiveDateTime::new(new_date, new_time);
-                return Some(from.timezone().from_utc_datetime(&new_naive));
-            }
+            let secs = time.num_seconds_from_midnight() + base as u32;
+            let carry = secs / 86_400;
+            let tod = secs - carry * 86_400;
+            let date = naive.date();
+            let new_date = match carry {
+                0 => date,
+                1 => date.succ_opt()?,
+                _ => {
+                    // Every wait is bounded by one week, so `carry <= 7`.
+                    let mut d = date;
+                    for _ in 0..carry {
+                        d = d.succ_opt()?;
+                    }
+                    d
+                }
+            };
+            // `tod < 86_400` and the nanosecond field is zero.
+            let new_time = unsafe {
+                NaiveTime::from_num_seconds_from_midnight_opt(tod, 0).unwrap_unchecked()
+            };
+            let new_naive = NaiveDateTime::new(new_date, new_time);
+            return Some(from.timezone().from_utc_datetime(&new_naive));
         } else if frac >= 1_000_000_000 {
             return from.clone().checked_add_signed(Self::duration_minus_sub(
                 diff_min,
@@ -1664,9 +1775,18 @@ impl OpenHours {
         let new_date = match carry {
             0 => date,
             1 => date.succ_opt()?,
-            _ => date.checked_add_days(Days::new(carry as u64))?,
+            _ => {
+                let mut d = date;
+                for _ in 0..carry {
+                    d = d.succ_opt()?;
+                }
+                d
+            }
         };
-        let new_time = NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos)?;
+        // `tod < 86_400` and the normalized nanos are `< 1e9`.
+        let new_time = unsafe {
+            NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos).unwrap_unchecked()
+        };
         let new_naive = NaiveDateTime::new(new_date, new_time);
         Some(from.timezone().from_utc_datetime(&new_naive))
     }
@@ -1893,7 +2013,10 @@ impl OpenHours {
         }
     }
 
-    fn parse_core(expression: &str, owned: bool) -> Arc<OpenHoursInner> {
+    fn parse_core(expression: &str, owned: bool) -> OpenHoursInner {
+        if let Some(inner) = Self::parse_simple_whole(expression, owned) {
+            return inner;
+        }
         // Apply each rule directly as union/subtraction of disjoint windows: the parse
         // cost scales with the number of rules/windows, never with MINUTES_PER_WEEK.
         let mut win_list = WindowBuf::new();
@@ -1907,6 +2030,9 @@ impl OpenHours {
 
             let trimmed = Self::trim_ascii_slice(rule_bytes);
             if trimmed.is_empty() {
+                continue;
+            }
+            if Self::parse_simple_rule_fast(trimmed, &mut win_list) {
                 continue;
             }
 
@@ -1956,27 +2082,42 @@ impl OpenHours {
             }
         }
 
-        let (windows, wmeta) = win_list.finish();
-        let wslice = windows.as_slice(wmeta);
-        let flags = if wslice.is_empty() {
-            FLAG_EMPTY
-        } else if wslice.len() == 1
-            && wslice[0].start == 0
-            && wslice[0].end == MINUTES_PER_WEEK as u16
+        let (windows, mut wmeta) = win_list.finish();
         {
-            FLAG_ALWAYS_OPEN
+            let wslice = windows.as_slice(wmeta);
+            if wslice.is_empty() {
+                wmeta |= FLAG_EMPTY;
+            } else if wslice.len() == 1
+                && wslice[0].start == 0
+                && wslice[0].end == MINUTES_PER_WEEK as u16
+            {
+                wmeta |= FLAG_ALWAYS_OPEN;
+            }
+        }
+        let state = if owned {
+            STATE_OWNED
+        } else if Self::is_json_plain(expression.as_bytes()) {
+            STATE_JSON_PLAIN
         } else {
             0
         };
-        Arc::new(OpenHoursInner {
+        OpenHoursInner {
             raw: RawStr::from_str(expression),
             windows,
             wmeta,
-        bitmask: AtomicPtr::new(std::ptr::null_mut()),
-        succ: AtomicPtr::new(std::ptr::null_mut()),
-        flags,
-        state: AtomicU8::new(if owned { STATE_OWNED } else { 0 }),
-    })
+            bitmask: AtomicPtr::new(std::ptr::null_mut()),
+            succ: AtomicPtr::new(std::ptr::null_mut()),
+            state: AtomicU8::new(state),
+        }
+    }
+
+    /// True when `bytes` can be placed verbatim between JSON string quotes: no
+    /// double quote, backslash, or unescaped control character (U+0000..U+001F).
+    #[inline]
+    fn is_json_plain(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
     }
 
     /// Sets or clears every bit in `[lo, hi)`; `hi <= MINUTES_PER_WEEK`.
@@ -2031,11 +2172,17 @@ impl OpenHours {
     /// and nanoseconds are produced directly so no 64-bit division by `1e9` is needed.
     #[inline(always)]
     fn duration_minus_sub(diff_min: usize, sub_seconds: i64, sub_nanos: i64) -> Duration {
+        // Callers only pass a masked/table minute distance (`<= 16383`) and the
+        // sub-minute remainder of a chrono timestamp (`0..60`, `0..1e9`), so the
+        // resulting duration is always tiny and well inside `TimeDelta`'s range.
+        // Constructing it directly avoids chrono's range-check branches on every
+        // point query.
         let secs = diff_min as i64 * 60 - sub_seconds;
         if sub_nanos == 0 {
-            Duration::seconds(secs)
+            unsafe { Duration::new(secs, 0).unwrap_unchecked() }
         } else {
-            Duration::new(secs - 1, (1_000_000_000 - sub_nanos) as u32).unwrap()
+            let nanos = (1_000_000_000 - sub_nanos) as u32;
+            unsafe { Duration::new(secs - 1, nanos).unwrap_unchecked() }
         }
     }
 
@@ -2089,6 +2236,112 @@ impl OpenHours {
             end -= 1;
         }
         &bytes[start..end]
+    }
+
+    /// Parses the dominant single-rule shape `Day[-Day] HH:MM-HH:MM` with a plain,
+    /// non-wrapping same-day range. Returns `(day_mask, start_min, end_min)`; anything
+    /// else (lists, `off`, `+`, overnight ranges, extra whitespace, ...) returns `None`
+    /// so the caller can fall back to the general tokenizer.
+    #[inline(always)]
+    fn parse_simple_rule_tokens(rule: &[u8]) -> Option<(u8, usize, usize)> {
+        let sp = Self::find_byte_swar(rule, 0, b' ');
+        if sp == 0 || sp + 1 >= rule.len() {
+            return None;
+        }
+        let day = &rule[..sp];
+        let time = &rule[sp + 1..];
+        let (d1, mut d2) = match day.len() {
+            2 => {
+                let d = Self::parse_day_pair(day[0], day[1])?;
+                (d, d)
+            }
+            5 if day[2] == b'-' => (
+                Self::parse_day_pair(day[0], day[1])?,
+                Self::parse_day_pair(day[3], day[4])?,
+            ),
+            _ => return None,
+        };
+        if time.len() != 11 || time[5] != b'-' {
+            return None;
+        }
+        let start = Self::parse_hhmm5(&time[..5])?;
+        let end = Self::parse_hhmm5(&time[6..])?;
+        if start >= end || end > 1440 {
+            return None;
+        }
+        if d2 < d1 {
+            d2 += 7;
+        }
+        let mut mask = 0u8;
+        let mut d = d1;
+        while d <= d2 {
+            mask |= 1 << (d % 7);
+            d += 1;
+        }
+        Some((mask, start, end))
+    }
+
+    /// Applies a simple single-rule shape into the general window list.
+    #[inline]
+    fn parse_simple_rule_fast(rule: &[u8], win_list: &mut WindowBuf) -> bool {
+        let Some((mask, start, end)) = Self::parse_simple_rule_tokens(rule) else {
+            return false;
+        };
+        let mut dm = mask;
+        while dm != 0 {
+            let day = dm.trailing_zeros() as usize;
+            dm &= dm - 1;
+            let day_base = day * 1440;
+            win_list.add_range(day_base + start, day_base + end);
+        }
+        true
+    }
+
+    /// Whole-expression fast path for a single simple rule whose merged windows fit
+    /// inline. Builds the payload directly, skipping the generic parse buffers.
+    #[inline]
+    fn parse_simple_whole(expression: &str, owned: bool) -> Option<OpenHoursInner> {
+        let (mask, start, end) = Self::parse_simple_rule_tokens(expression.as_bytes())?;
+        if mask.count_ones() as usize > INLINE_WINDOWS {
+            return None;
+        }
+        let mut data = [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS];
+        let mut n = 0usize;
+        let mut dm = mask;
+        while dm != 0 {
+            let day = dm.trailing_zeros() as usize;
+            dm &= dm - 1;
+            let l = (day * 1440 + start) as u16;
+            let h = (day * 1440 + end) as u16;
+            if n > 0 && data[n - 1].end == l && end == 1440 && start == 0 {
+                data[n - 1].end = h;
+            } else {
+                data[n] = TimeWindow { start: l, end: h };
+                n += 1;
+            }
+        }
+        let mut wmeta = n as u8;
+        if n == 1 && data[0].start == 0 && data[0].end == MINUTES_PER_WEEK as u16 {
+            wmeta |= FLAG_ALWAYS_OPEN;
+        }
+        let windows = Windows {
+            data: WindowsData { inline: data },
+        };
+        let state = if owned {
+            STATE_OWNED
+        } else if Self::is_json_plain(expression.as_bytes()) {
+            STATE_JSON_PLAIN
+        } else {
+            0
+        };
+        Some(OpenHoursInner {
+            raw: RawStr::from_str(expression),
+            windows,
+            wmeta,
+            bitmask: AtomicPtr::new(std::ptr::null_mut()),
+            succ: AtomicPtr::new(std::ptr::null_mut()),
+            state: AtomicU8::new(state),
+        })
     }
 
     fn parse_rule_tokens_fast(
@@ -2175,9 +2428,12 @@ impl OpenHours {
         if trimmed.len() < 2 {
             return None;
         }
-        let b0 = trimmed[0].to_ascii_lowercase();
-        let b1 = trimmed[1].to_ascii_lowercase();
-        match (b0, b1) {
+        Self::parse_day_pair(trimmed[0], trimmed[1])
+    }
+
+    #[inline(always)]
+    fn parse_day_pair(b0: u8, b1: u8) -> Option<usize> {
+        match (b0.to_ascii_lowercase(), b1.to_ascii_lowercase()) {
             (b'm', b'o') => Some(0),
             (b't', b'u') => Some(1),
             (b'w', b'e') => Some(2),
@@ -2236,21 +2492,8 @@ impl OpenHours {
     #[inline(always)]
     fn parse_minute_of_day_fast(time: &[u8]) -> Option<usize> {
         let trimmed = Self::trim_ascii_slice(time);
-        // The overwhelmingly common `HH:MM` form: five bytes, digits around a colon.
-        if let [h1, h2, b':', m1, m2] = trimmed {
-            let h1 = h1.wrapping_sub(b'0');
-            let h2 = h2.wrapping_sub(b'0');
-            let m1 = m1.wrapping_sub(b'0');
-            let m2 = m2.wrapping_sub(b'0');
-            if h1 < 10 && h2 < 10 && m1 < 10 && m2 < 10 {
-                let h = (h1 * 10 + h2) as usize;
-                let m = (m1 * 10 + m2) as usize;
-                return if h <= 24 && m < 60 {
-                    Some(h * 60 + m)
-                } else {
-                    None
-                };
-            }
+        if let Some(v) = Self::parse_hhmm5(trimmed) {
+            return Some(v);
         }
         let colon_idx = trimmed.iter().position(|&b| b == b':')?;
         let h = Self::parse_u32_fast(&trimmed[..colon_idx])? as usize;
@@ -2260,6 +2503,26 @@ impl OpenHours {
         } else {
             None
         }
+    }
+
+    /// Parses exactly five bytes in the `HH:MM` form.
+    #[inline(always)]
+    fn parse_hhmm5(time: &[u8]) -> Option<usize> {
+        let [h1, h2, b':', m1, m2] = time else {
+            return None;
+        };
+        let h1 = h1.wrapping_sub(b'0');
+        let h2 = h2.wrapping_sub(b'0');
+        let m1 = m1.wrapping_sub(b'0');
+        let m2 = m2.wrapping_sub(b'0');
+        if h1 < 10 && h2 < 10 && m1 < 10 && m2 < 10 {
+            let h = (h1 * 10 + h2) as usize;
+            let m = (m1 * 10 + m2) as usize;
+            if h <= 24 && m < 60 {
+                return Some(h * 60 + m);
+            }
+        }
+        None
     }
 
     #[inline(always)]
