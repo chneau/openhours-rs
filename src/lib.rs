@@ -58,13 +58,14 @@ const KEY_LEN_MASK: u32 = !KEY_NOT_JSON;
 const KEY_OFFSET: usize = std::mem::offset_of!(Interned, key_len) + std::mem::size_of::<u32>();
 
 const fn day_pair_index(a: u8, b: u8) -> usize {
-    ((a - b'a') as usize) * 26 + (b - b'a') as usize
+    (((a - b'a') as usize) << 5) | (b - b'a') as usize
 }
 
 /// Maps two ASCII weekday letters (lowercased via `| 0x20`) to Monday=0..Sunday=6,
-/// with `u8::MAX` for any other pair.
-const DAY_PAIR: [u8; 26 * 26] = {
-    let mut t = [u8::MAX; 26 * 26];
+/// with `u8::MAX` for any other pair. A 32x32 power-of-two stride lets the hot
+/// lookup index with shifts instead of the small multiply a 26x26 grid needs.
+const DAY_PAIR: [u8; 32 * 32] = {
+    let mut t = [u8::MAX; 32 * 32];
     t[day_pair_index(b'm', b'o')] = 0;
     t[day_pair_index(b't', b'u')] = 1;
     t[day_pair_index(b'w', b'e')] = 2;
@@ -2565,12 +2566,11 @@ impl OpenHours {
 
     #[inline(always)]
     fn parse_day_pair(b0: u8, b1: u8) -> Option<usize> {
-        let c0 = b0 | 0x20;
-        let c1 = b1 | 0x20;
-        let i0 = c0.wrapping_sub(b'a');
-        let i1 = c1.wrapping_sub(b'a');
-        if i0 < 26 && i1 < 26 {
-            let v = DAY_PAIR[(i0 as usize) * 26 + i1 as usize];
+        let i0 = (b0 | 0x20).wrapping_sub(b'a');
+        let i1 = (b1 | 0x20).wrapping_sub(b'a');
+        // Both indices are below 32 iff every bit >= 32 is clear in both.
+        if (i0 | i1) < 32 {
+            let v = DAY_PAIR[((i0 as usize) << 5) | i1 as usize];
             if v < 7 {
                 return Some(v as usize);
             }
@@ -2641,29 +2641,21 @@ impl OpenHours {
     /// Parses exactly five bytes in the `HH:MM` form.
     #[inline(always)]
     fn parse_hhmm5(time: &[u8]) -> Option<usize> {
-        let [h1, h2, b':', m1, m2] = time else {
+        let [h1, h2, _, m1, m2] = time else {
             return None;
         };
-        // Validate both two-digit fields without per-digit branches: with the
-        // high bit set, subtracting '0' cannot borrow across bytes, so a valid
-        // digit lands in 0x80..=0x89 (high nibble 8).
-        let hb = (*h1 as u16) | ((*h2 as u16) << 8);
-        let mb = (*m1 as u16) | ((*m2 as u16) << 8);
-        if (hb | mb) & 0x8080 != 0 {
+        if time[2] != b':' {
             return None;
         }
-        let ha = (hb | 0x8080).wrapping_sub(0x3030);
-        let ma = (mb | 0x8080).wrapping_sub(0x3030);
-        // Reject bytes outside 0x80..=0x89 (digits 0..=9).
-        if ((ha & 0x7f7f).wrapping_add(0x7676)
-            | (ma & 0x7f7f).wrapping_add(0x7676))
-            & 0x8080
-            != 0
-        {
+        let h1 = h1.wrapping_sub(b'0');
+        let h2 = h2.wrapping_sub(b'0');
+        let m1 = m1.wrapping_sub(b'0');
+        let m2 = m2.wrapping_sub(b'0');
+        if h1 > 9 || h2 > 9 || m1 > 9 || m2 > 9 {
             return None;
         }
-        let h = ((ha & 0x0f) * 10 + ((ha >> 8) & 0x0f)) as usize;
-        let m = ((ma & 0x0f) * 10 + ((ma >> 8) & 0x0f)) as usize;
+        let h = (h1 * 10 + h2) as usize;
+        let m = (m1 * 10 + m2) as usize;
         if h <= 24 && m < 60 {
             Some(h * 60 + m)
         } else {
