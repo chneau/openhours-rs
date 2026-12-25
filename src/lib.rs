@@ -23,9 +23,13 @@ const FLAG_MASK: u8 = FLAG_EMPTY | FLAG_ALWAYS_OPEN;
 /// intern pool) defer their first lazy-table query to a direct window scan so one-shot
 /// `parse_uncached` callers do not pay to materialize week-sized tables; a second query
 /// builds the table as usual.
-const STATE_OWNED: u8 = 1;
-const STATE_BITMASK_USED: u8 = 2;
-const STATE_TABLE_USED: u8 = 4;
+const STATE_BITMASK_USED: u8 = 1;
+const STATE_TABLE_USED: u8 = 2;
+
+/// Low pointer bit tagging an owned (`parse_uncached`) handle. Both `OpenHoursInner`
+/// and `OwnedInner` are at least 8-byte aligned, so the bit is always free and lets
+/// Clone/Drop distinguish owned handles without touching the payload.
+const OWNED_TAG: usize = 1;
 
 /// High bit of a packed query-table entry: set when the week-minute is open.
 const OPEN_FLAG: u64 = 1 << 63;
@@ -791,10 +795,8 @@ pub struct OpenHoursInner {
     /// Encodes the `Windows` variant, inline window count, and the `FLAG_EMPTY` /
     /// `FLAG_ALWAYS_OPEN` bits (see [`WINDOWS_HEAP`], [`FLAG_MASK`]).
     wmeta: u8,
-    /// Bit flags ([`STATE_OWNED`], first-query markers). True `STATE_OWNED` means handles
-    /// own an atomic refcount allocation wrapping this payload (`parse_uncached`);
-    /// interned/static payloads are kept alive by the pool, so their handles are plain
-    /// non-owning pointers and cloning or dropping them is free.
+    /// First-query marker bits ([`STATE_BITMASK_USED`], [`STATE_TABLE_USED`]) for owned
+    /// payloads. Ownership itself is tagged in the handle pointer ([`OWNED_TAG`]).
     state: AtomicU8,
     /// Lazily built per-minute open bitmask. It is a pure function of `windows`, so
     /// parse-only workloads never allocate or populate it. The pointer is null until
@@ -883,25 +885,30 @@ unsafe impl Sync for OpenHours {}
 impl OpenHours {
     #[inline(always)]
     fn interned(ptr: *const OpenHoursInner) -> Self {
+        debug_assert_eq!(ptr as usize & OWNED_TAG, 0);
         OpenHours { inner: ptr }
     }
 
     #[inline(always)]
     fn owned_from_inner(inner: OpenHoursInner) -> Self {
-        debug_assert!(inner.state.load(Ordering::Relaxed) & STATE_OWNED != 0);
         let raw = Box::into_raw(Box::new(OwnedInner {
             inner,
             refs: AtomicUsize::new(1),
         }));
         OpenHours {
-            inner: unsafe { std::ptr::addr_of!((*raw).inner) },
+            inner: (raw as usize | OWNED_TAG) as *const OpenHoursInner,
         }
+    }
+
+    #[inline(always)]
+    fn untagged(&self) -> *const OpenHoursInner {
+        (self.inner as usize & !OWNED_TAG) as *const OpenHoursInner
     }
 
     #[inline(always)]
     fn owned_ptr(&self) -> *mut OwnedInner {
         debug_assert_eq!(std::mem::offset_of!(OwnedInner, inner), 0);
-        self.inner as *mut OwnedInner
+        self.untagged() as *mut OwnedInner
     }
 
     #[inline(always)]
@@ -911,7 +918,7 @@ impl OpenHours {
 
     #[inline(always)]
     fn is_owned(&self) -> bool {
-        unsafe { (*self.inner).state.load(Ordering::Relaxed) & STATE_OWNED != 0 }
+        self.inner as usize & OWNED_TAG != 0
     }
 }
 
@@ -931,7 +938,14 @@ impl Drop for OpenHours {
         if self.is_owned() {
             unsafe {
                 let p = self.owned_ptr();
-                if (*p).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+                // Fast path for the common sole-owner drop: a plain Acquire load
+                // avoids the locked decrement. While another handle exists the
+                // count is at least 2 (clone increments before returning), so a
+                // read of 1 means no clone can race; Acquire also synchronizes
+                // with prior droppers' Release decrements before freeing.
+                if (*p).refs.load(Ordering::Acquire) == 1 {
+                    drop(Box::from_raw(p));
+                } else if (*p).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
                     drop(Box::from_raw(p));
                 }
             }
@@ -967,7 +981,7 @@ impl std::ops::Deref for OpenHours {
 
     #[inline(always)]
     fn deref(&self) -> &OpenHoursInner {
-        unsafe { &*self.inner }
+        unsafe { &*self.untagged() }
     }
 }
 
@@ -1019,7 +1033,7 @@ impl OpenHours {
             }
         }
 
-        let parsed = Arc::new(Self::parse_core(trimmed, false));
+        let parsed = Arc::new(Self::parse_core(trimmed));
         let mut pool = INTERN_POOL.write();
         if let Some(entry) = pool.get(trimmed) {
             let interned = entry.interned_ptr();
@@ -1092,7 +1106,7 @@ impl OpenHours {
             }
         }
 
-        let parsed = Arc::new(Self::parse_core(trimmed, false));
+        let parsed = Arc::new(Self::parse_core(trimmed));
         let mut pool = INTERN_POOL.write();
         if let Some(entry) = pool.get(trimmed) {
             let interned = entry.interned_ptr();
@@ -1168,7 +1182,27 @@ impl OpenHours {
         if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
             return Self::interned_static(&ALWAYS_OPEN_INNER);
         }
-        Self::owned_from_inner(Self::parse_core(trimmed, true))
+        if let Some((mask, start, end)) = Self::parse_simple_rule_tokens(trimmed.as_bytes()) {
+            if POPCOUNT7[mask as usize] as usize <= INLINE_WINDOWS {
+                let mut boxed = Box::<OwnedInner>::new_uninit();
+                unsafe {
+                    let p = boxed.as_mut_ptr();
+                    Self::fill_simple_whole(
+                        std::ptr::addr_of_mut!((*p).inner),
+                        trimmed,
+                        mask,
+                        start,
+                        end,
+                    );
+                    std::ptr::write(std::ptr::addr_of_mut!((*p).refs), AtomicUsize::new(1));
+                    let raw = Box::into_raw(boxed.assume_init());
+                    return OpenHours {
+                        inner: (raw as usize | OWNED_TAG) as *const OpenHoursInner,
+                    };
+                }
+            }
+        }
+        Self::owned_from_inner(Self::parse_core_general(trimmed))
     }
 
     /// Reconstructs an owned `Arc<OpenHours>` from a pool-owned pointer. The intern pool
@@ -1363,8 +1397,14 @@ impl OpenHours {
     #[inline(never)]
     fn is_open_week_min_cold(&self, week_min: usize) -> bool {
         if self.defer_first_table(STATE_BITMASK_USED) {
+            // Windows are sorted and disjoint, so the first window starting after
+            // `week_min` proves no later window can contain it.
             for w in self.windows.as_slice(self.wmeta) {
-                if week_min >= w.start as usize && week_min < w.end as usize {
+                let start = w.start as usize;
+                if week_min < start {
+                    return false;
+                }
+                if week_min < w.end as usize {
                     return true;
                 }
             }
@@ -1381,8 +1421,11 @@ impl OpenHours {
     /// concurrent first query takes the window-scan fallback.
     #[inline(always)]
     fn defer_first_table(&self, marker: u8) -> bool {
+        if !self.is_owned() {
+            return false;
+        }
         let st = self.state.load(Ordering::Relaxed);
-        if st & STATE_OWNED != 0 && st & marker == 0 {
+        if st & marker == 0 {
             // Markers are pure performance hints (the window-scan fallback is always
             // correct). A plain relaxed store avoids an atomic RMW on every one-shot
             // `parse_uncached` query; if racing first queries overwrite each other's
@@ -2034,17 +2077,17 @@ impl OpenHours {
     }
 
     #[inline]
-    fn parse_core(expression: &str, owned: bool) -> OpenHoursInner {
-        if let Some(inner) = Self::parse_simple_whole(expression, owned) {
+    fn parse_core(expression: &str) -> OpenHoursInner {
+        if let Some(inner) = Self::parse_simple_whole(expression) {
             return inner;
         }
-        Self::parse_core_general(expression, owned)
+        Self::parse_core_general(expression)
     }
 
     /// General multi-rule parser: kept out of line so the simple single-window shape
     /// stays a small leaf path with no large stack frame or saved registers.
     #[inline(never)]
-    fn parse_core_general(expression: &str, owned: bool) -> OpenHoursInner {
+    fn parse_core_general(expression: &str) -> OpenHoursInner {
         // Apply each rule directly as union/subtraction of disjoint windows: the parse
         // cost scales with the number of rules/windows, never with MINUTES_PER_WEEK.
         let mut win_list = WindowBuf::new();
@@ -2122,14 +2165,13 @@ impl OpenHours {
                 wmeta |= FLAG_ALWAYS_OPEN;
             }
         }
-        let state = if owned { STATE_OWNED } else { 0 };
         OpenHoursInner {
             raw: RawStr::from_str(expression),
             windows,
             wmeta,
             bitmask: AtomicPtr::new(std::ptr::null_mut()),
             succ: AtomicPtr::new(std::ptr::null_mut()),
-            state: AtomicU8::new(state),
+            state: AtomicU8::new(0),
         }
     }
 
@@ -2265,24 +2307,23 @@ impl OpenHours {
     /// so the caller can fall back to the general tokenizer.
     #[inline(always)]
     fn parse_simple_rule_tokens(rule: &[u8]) -> Option<(u8, usize, usize)> {
-        let sp = Self::find_byte_swar(rule, 0, b' ');
-        if sp == 0 || sp + 1 >= rule.len() {
-            return None;
-        }
-        let day = &rule[..sp];
-        let time = &rule[sp + 1..];
-        let (d1, mut d2) = match day.len() {
-            2 => {
-                let d = Self::parse_day_pair(day[0], day[1])?;
-                (d, d)
+        // The simple shape is `Day[-Day] HH:MM-HH:MM`, so the only valid total
+        // lengths are 14 (`Mo 08:00-18:00`) and 17 (`Mo-Fr 08:00-18:00`) with
+        // the space at a fixed index. Rejecting every other length up front avoids
+        // a delimiter scan on the hot single-rule path.
+        let (d1, mut d2, time) = match rule.len() {
+            14 if rule[2] == b' ' => {
+                let d = Self::parse_day_pair(rule[0], rule[1])?;
+                (d, d, &rule[3..])
             }
-            5 if day[2] == b'-' => (
-                Self::parse_day_pair(day[0], day[1])?,
-                Self::parse_day_pair(day[3], day[4])?,
+            17 if rule[5] == b' ' && rule[2] == b'-' => (
+                Self::parse_day_pair(rule[0], rule[1])?,
+                Self::parse_day_pair(rule[3], rule[4])?,
+                &rule[6..],
             ),
             _ => return None,
         };
-        if time.len() != 11 || time[5] != b'-' {
+        if time[5] != b'-' {
             return None;
         }
         let start = Self::parse_hhmm5(&time[..5])?;
@@ -2312,15 +2353,19 @@ impl OpenHours {
         true
     }
 
-    /// Whole-expression fast path for a single simple rule whose merged windows fit
-    /// inline. Builds the payload directly, skipping the generic parse buffers.
+    /// Writes a validated single-rule payload directly into `dst` so both the cached
+    /// and owned parse paths avoid staging a week-size struct through the stack.
     #[inline(always)]
-    fn parse_simple_whole(expression: &str, owned: bool) -> Option<OpenHoursInner> {
-        let (mask, start, end) = Self::parse_simple_rule_tokens(expression.as_bytes())?;
-        if POPCOUNT7[mask as usize] as usize > INLINE_WINDOWS {
-            return None;
-        }
-        let mut data = [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS];
+    unsafe fn fill_simple_whole(
+        dst: *mut OpenHoursInner,
+        expression: &str,
+        mask: u8,
+        start: usize,
+        end: usize,
+    ) {
+        debug_assert!(POPCOUNT7[mask as usize] as usize <= INLINE_WINDOWS);
+        // `Windows` starts with its inline payload union at offset 0 and align 2.
+        let data = std::ptr::addr_of_mut!((*dst).windows).cast::<TimeWindow>();
         let mut n = 0usize;
         let mut dm = mask;
         if start == 0 && end == 1440 {
@@ -2330,10 +2375,10 @@ impl OpenHours {
                 dm &= dm - 1;
                 let l = (day * 1440) as u16;
                 let h = l + 1440;
-                if n > 0 && data[n - 1].end == l {
-                    data[n - 1].end = h;
+                if n > 0 && unsafe { (*data.add(n - 1)).end } == l {
+                    unsafe { (*data.add(n - 1)).end = h };
                 } else {
-                    data[n] = TimeWindow { start: l, end: h };
+                    unsafe { data.add(n).write(TimeWindow { start: l, end: h }) };
                     n += 1;
                 }
             }
@@ -2341,29 +2386,77 @@ impl OpenHours {
             while dm != 0 {
                 let day = dm.trailing_zeros() as usize;
                 dm &= dm - 1;
-                data[n] = TimeWindow {
-                    start: (day * 1440 + start) as u16,
-                    end: (day * 1440 + end) as u16,
+                unsafe {
+                    data.add(n).write(TimeWindow {
+                        start: (day * 1440 + start) as u16,
+                        end: (day * 1440 + end) as u16,
+                    })
                 };
                 n += 1;
             }
         }
+        debug_assert!(n <= INLINE_WINDOWS);
         let mut wmeta = n as u8;
-        if n == 1 && data[0].start == 0 && data[0].end == MINUTES_PER_WEEK as u16 {
+        if n == 1 && unsafe { (*data).start == 0 && (*data).end == MINUTES_PER_WEEK as u16 } {
             wmeta |= FLAG_ALWAYS_OPEN;
         }
-        let windows = Windows {
-            data: WindowsData { inline: data },
-        };
-        let state = if owned { STATE_OWNED } else { 0 };
-        Some(OpenHoursInner {
-            raw: RawStr::from_str(expression),
-            windows,
-            wmeta,
-            bitmask: AtomicPtr::new(std::ptr::null_mut()),
-            succ: AtomicPtr::new(std::ptr::null_mut()),
-            state: AtomicU8::new(state),
-        })
+        unsafe {
+            Self::write_raw(std::ptr::addr_of_mut!((*dst).raw), expression);
+            std::ptr::write(std::ptr::addr_of_mut!((*dst).wmeta), wmeta);
+            std::ptr::write(std::ptr::addr_of_mut!((*dst).state), AtomicU8::new(0));
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*dst).bitmask),
+                AtomicPtr::new(std::ptr::null_mut()),
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*dst).succ),
+                AtomicPtr::new(std::ptr::null_mut()),
+            );
+        }
+    }
+
+    /// Initializes `dst` in place (same layout as [`RawStr::from_str`]).
+    #[inline(always)]
+    unsafe fn write_raw(dst: *mut RawStr, s: &str) {
+        let n = s.len();
+        unsafe {
+            let data = std::ptr::addr_of_mut!((*dst).data).cast::<u8>();
+            if n == INLINE_RAW {
+                // The 17-byte payload plus the trailing tag covers the whole
+                // fixed-size byte array, so no pre-zeroing store is needed.
+                RawStr::copy_inline(data, s.as_ptr(), INLINE_RAW);
+                *data.add(INLINE_RAW) = INLINE_RAW as u8;
+            } else if n < INLINE_RAW {
+                // Keep the full fixed-size byte array initialized for validity.
+                (data as *mut u128).write_unaligned(0);
+                (data.add(16) as *mut u16).write_unaligned(0);
+                if n > 0 {
+                    RawStr::copy_inline(data, s.as_ptr(), n);
+                }
+                *data.add(INLINE_RAW) = n as u8;
+            } else {
+                let ptr = Box::into_raw(Box::<str>::from(s)) as *mut u8;
+                (data as *mut usize).write_unaligned(ptr as usize);
+                (data.add(8) as *mut usize).write_unaligned(n);
+                *data.add(INLINE_RAW) = RAW_HEAP;
+                *data.add(INLINE_RAW + 1) = 0;
+            }
+        }
+    }
+
+    /// Whole-expression fast path for a single simple rule whose merged windows fit
+    /// inline. Builds the payload directly, skipping the generic parse buffers.
+    #[inline(always)]
+    fn parse_simple_whole(expression: &str) -> Option<OpenHoursInner> {
+        let (mask, start, end) = Self::parse_simple_rule_tokens(expression.as_bytes())?;
+        if POPCOUNT7[mask as usize] as usize > INLINE_WINDOWS {
+            return None;
+        }
+        let mut uninit = std::mem::MaybeUninit::<OpenHoursInner>::uninit();
+        unsafe {
+            Self::fill_simple_whole(uninit.as_mut_ptr(), expression, mask, start, end);
+            Some(uninit.assume_init())
+        }
     }
 
     fn parse_rule_tokens_fast(
@@ -2453,12 +2546,7 @@ impl OpenHours {
     /// is in `0..7` and a wrapped range has already been extended by 7 (`d2 <= 12`).
     #[inline(always)]
     fn day_range_mask(d1: usize, d2: usize) -> u8 {
-        let mut bits = 0u16;
-        let mut d = d1;
-        while d <= d2 {
-            bits |= 1u16 << d;
-            d += 1;
-        }
+        let bits = ((1u16 << (d2 - d1 + 1)) - 1) << d1;
         ((bits | (bits >> 7)) & 0x7f) as u8
     }
 
@@ -2543,18 +2631,31 @@ impl OpenHours {
         let [h1, h2, b':', m1, m2] = time else {
             return None;
         };
-        let h1 = h1.wrapping_sub(b'0');
-        let h2 = h2.wrapping_sub(b'0');
-        let m1 = m1.wrapping_sub(b'0');
-        let m2 = m2.wrapping_sub(b'0');
-        if h1 < 10 && h2 < 10 && m1 < 10 && m2 < 10 {
-            let h = (h1 * 10 + h2) as usize;
-            let m = (m1 * 10 + m2) as usize;
-            if h <= 24 && m < 60 {
-                return Some(h * 60 + m);
-            }
+        // Validate both two-digit fields without per-digit branches: with the
+        // high bit set, subtracting '0' cannot borrow across bytes, so a valid
+        // digit lands in 0x80..=0x89 (high nibble 8).
+        let hb = (*h1 as u16) | ((*h2 as u16) << 8);
+        let mb = (*m1 as u16) | ((*m2 as u16) << 8);
+        if (hb | mb) & 0x8080 != 0 {
+            return None;
         }
-        None
+        let ha = (hb | 0x8080).wrapping_sub(0x3030);
+        let ma = (mb | 0x8080).wrapping_sub(0x3030);
+        // Reject bytes outside 0x80..=0x89 (digits 0..=9).
+        if ((ha & 0x7f7f).wrapping_add(0x7676)
+            | (ma & 0x7f7f).wrapping_add(0x7676))
+            & 0x8080
+            != 0
+        {
+            return None;
+        }
+        let h = ((ha & 0x0f) * 10 + ((ha >> 8) & 0x0f)) as usize;
+        let m = ((ma & 0x0f) * 10 + ((ma >> 8) & 0x0f)) as usize;
+        if h <= 24 && m < 60 {
+            Some(h * 60 + m)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
