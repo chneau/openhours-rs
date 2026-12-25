@@ -7,6 +7,7 @@ use rustc_hash::FxHashMap;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use std::mem::ManuallyDrop;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -25,28 +26,44 @@ const OPEN_FLAG: u16 = 0x8000;
 /// The largest possible value is `(MINUTES_PER_WEEK - 1) + (MINUTES_PER_WEEK - 1) < 2^15`.
 const CHANGE_MASK: u16 = 0x7fff;
 
-/// A raw `Arc<OpenHours>` pointer owned by the intern pool. The pool never removes or
-/// drops entries, so each pointer keeps its allocation alive for the process lifetime and
-/// can be safely shared with the lock-free lookup caches.
-#[derive(Clone, Copy)]
-struct Interned(*const OpenHours);
+/// Pool-owned pair of `Arc`s for one interned expression. The pool never removes or drops
+/// entries, so both payload pointers stay alive for the process lifetime and can be
+/// shared with the lock-free lookup caches. The inner `Arc` is kept alive here while
+/// `OpenHours` handles (owned or JSON-deserialized) merely point at its payload.
+struct Interned {
+    outer: Arc<OpenHours>,
+    inner: Arc<OpenHoursInner>,
+}
 
-// SAFETY: `OpenHours` is immutable after construction (the lazy `succ` table is
-// synchronized internally) and each `Interned` owns one strong reference.
-unsafe impl Send for Interned {}
-unsafe impl Sync for Interned {}
+impl Interned {
+    #[inline(always)]
+    fn outer_ptr(&self) -> *const OpenHours {
+        Arc::as_ptr(&self.outer)
+    }
+
+    #[inline(always)]
+    fn inner_ptr(&self) -> *const OpenHoursInner {
+        Arc::as_ptr(&self.inner)
+    }
+}
 
 static INTERN_POOL: LazyLock<RwLock<FxHashMap<String, Interned>>> =
     LazyLock::new(|| RwLock::new(FxHashMap::default()));
 
 /// Direct-mapped single-entry L1 lookup cache (stores pool-owned pointers).
 static L1_CACHE: AtomicPtr<OpenHours> = AtomicPtr::new(std::ptr::null_mut());
+/// Same L1 idea, but for the inner `Arc` payload: `parse_owned`/`Deserialize` only
+/// need `OpenHoursInner`, so pointing the cache straight at it saves one dependent
+/// pointer load on the hit path.
+static L1_INNER_CACHE: AtomicPtr<OpenHoursInner> = AtomicPtr::new(std::ptr::null_mut());
 const L2_SETS: usize = 128;
 /// Small 2-way set-associative L2 cache in front of the global pool map.
 static L2_CACHE: [AtomicPtr<OpenHours>; L2_SETS * 2] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
+static L2_INNER_CACHE: [AtomicPtr<OpenHoursInner>; L2_SETS * 2] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
 
-static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
+static ALWAYS_OPEN_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
     let mut bm = vec![!0u64; BITMASK_WORDS];
     let rem = MINUTES_PER_WEEK % 64;
     if rem != 0 {
@@ -54,48 +71,54 @@ static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
     }
     let bm_arr: Box<[u64; BITMASK_WORDS]> = bm.into_boxed_slice().try_into().unwrap();
     let bm_ptr = Box::into_raw(bm_arr);
-    Arc::new(OpenHours {
-        inner: Arc::new(OpenHoursInner {
-            raw: RawStr::from_str("24/7"),
-            windows: Windows::Inline {
-                len: 1,
-                data: [
-                    TimeWindow {
-                        start: 0,
-                        end: MINUTES_PER_WEEK as u16,
-                    },
-                    TimeWindow { start: 0, end: 0 },
-                    TimeWindow { start: 0, end: 0 },
-                    TimeWindow { start: 0, end: 0 },
-                    TimeWindow { start: 0, end: 0 },
-                    TimeWindow { start: 0, end: 0 },
-                    TimeWindow { start: 0, end: 0 },
-                    TimeWindow { start: 0, end: 0 },
-                ],
+    let (windows, wmeta) = Windows::from_inline(
+        [
+            TimeWindow {
+                start: 0,
+                end: MINUTES_PER_WEEK as u16,
             },
-            bitmask: AtomicPtr::new(bm_ptr),
-            succ: AtomicPtr::new(std::ptr::null_mut()),
-            flags: FLAG_ALWAYS_OPEN,
-        }),
+            TimeWindow { start: 0, end: 0 },
+            TimeWindow { start: 0, end: 0 },
+            TimeWindow { start: 0, end: 0 },
+            TimeWindow { start: 0, end: 0 },
+            TimeWindow { start: 0, end: 0 },
+        ],
+        1,
+    );
+    Arc::new(OpenHoursInner {
+        raw: RawStr::from_str("24/7"),
+        windows,
+        wmeta,
+        bitmask: AtomicPtr::new(bm_ptr),
+        succ: AtomicPtr::new(std::ptr::null_mut()),
+        flags: FLAG_ALWAYS_OPEN,
+        owned: false,
+    })
+});
+
+static ALWAYS_OPEN: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
+    Arc::new(OpenHours::interned(Arc::as_ptr(&ALWAYS_OPEN_INNER)))
+});
+
+static EMPTY_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
+    let bm_arr: Box<[u64; BITMASK_WORDS]> =
+        vec![0u64; BITMASK_WORDS].into_boxed_slice().try_into().unwrap();
+    let bm_ptr = Box::into_raw(bm_arr);
+    let (windows, wmeta) =
+        Windows::from_inline([TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS], 0);
+    Arc::new(OpenHoursInner {
+        raw: RawStr::from_str(""),
+        windows,
+        wmeta,
+        bitmask: AtomicPtr::new(bm_ptr),
+        succ: AtomicPtr::new(std::ptr::null_mut()),
+        flags: FLAG_EMPTY,
+        owned: false,
     })
 });
 
 static EMPTY: LazyLock<Arc<OpenHours>> = LazyLock::new(|| {
-    let bm_arr: Box<[u64; BITMASK_WORDS]> =
-        vec![0u64; BITMASK_WORDS].into_boxed_slice().try_into().unwrap();
-    let bm_ptr = Box::into_raw(bm_arr);
-    Arc::new(OpenHours {
-        inner: Arc::new(OpenHoursInner {
-            raw: RawStr::from_str(""),
-            windows: Windows::Inline {
-                len: 0,
-                data: [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS],
-            },
-            bitmask: AtomicPtr::new(bm_ptr),
-            succ: AtomicPtr::new(std::ptr::null_mut()),
-            flags: FLAG_EMPTY,
-        }),
-    })
+    Arc::new(OpenHours::interned(Arc::as_ptr(&EMPTY_INNER)))
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -105,7 +128,7 @@ pub struct TimeWindow {
 }
 
 const INLINE_RAW: usize = 24;
-const INLINE_WINDOWS: usize = 8;
+const INLINE_WINDOWS: usize = 6;
 
 /// Small-string optimization for the stored expression: schedules up to 24 bytes
 /// (the common single-rule case) live inline in the `Arc` payload, avoiding a
@@ -113,8 +136,9 @@ const INLINE_WINDOWS: usize = 8;
 ///
 /// The compact fixed-offset layout lets the cache hit path load the length and data
 /// without an enum tag; long expressions store their heap pointer in the same first
-/// eight bytes of `data`.
-#[repr(C, align(8))]
+/// eight bytes of `data`. All multi-byte accesses use unaligned reads, so the struct
+/// stays 4-byte aligned and packs tightly next to `Windows` inside `OpenHoursInner`.
+#[repr(C)]
 struct RawStr {
     data: [u8; INLINE_RAW],
     len: u32,
@@ -205,35 +229,58 @@ impl PartialEq for RawStr {
 }
 impl Eq for RawStr {}
 
-/// Small-vector storage for the baked disjoint windows. Up to 8 windows (covers
+/// Small-vector storage for the baked disjoint windows. Up to 6 windows (covers
 /// typical daily schedules) live inline in the `Arc` payload; larger schedules
 /// spill to a boxed slice.
-#[derive(Debug, Clone)]
-enum Windows {
-    Inline {
-        len: u8,
-        data: [TimeWindow; INLINE_WINDOWS],
-    },
-    Heap(Box<[TimeWindow]>),
+///
+/// The inline payload and the heap fat pointer share a 24-byte union; a tag byte
+/// kept beside it in `OpenHoursInner` selects the variant (and holds the inline
+/// length). This avoids the enum-discriminant padding a `Box` variant would otherwise
+/// force on every schedule object.
+#[repr(C)]
+union WindowsData {
+    inline: [TimeWindow; INLINE_WINDOWS],
+    heap: ManuallyDrop<Box<[TimeWindow]>>,
+}
+
+/// Heap variant marker in a windows meta byte; low bits are the inline window count
+/// (0..=INLINE_WINDOWS).
+const WINDOWS_HEAP: u8 = 0x10;
+
+struct Windows {
+    data: WindowsData,
 }
 
 impl Windows {
     #[inline(always)]
-    fn as_slice(&self) -> &[TimeWindow] {
-        match self {
-            Windows::Inline { len, data } => &data[..*len as usize],
-            Windows::Heap(w) => w,
+    fn from_inline(data: [TimeWindow; INLINE_WINDOWS], len: u8) -> (Self, u8) {
+        debug_assert!(len as usize <= INLINE_WINDOWS);
+        (Windows { data: WindowsData { inline: data } }, len)
+    }
+
+    #[inline(always)]
+    fn from_heap(windows: Box<[TimeWindow]>) -> (Self, u8) {
+        (Windows { data: WindowsData { heap: ManuallyDrop::new(windows) } }, WINDOWS_HEAP)
+    }
+
+    #[inline(always)]
+    fn as_slice(&self, meta: u8) -> &[TimeWindow] {
+        if meta & WINDOWS_HEAP != 0 {
+            let heap = unsafe { &self.data.heap };
+            &**heap
+        } else {
+            unsafe { &self.data.inline[..(meta & !WINDOWS_HEAP) as usize] }
+        }
+    }
+
+    /// Frees the heap slice if this is a heap-backed schedule.
+    #[inline(always)]
+    unsafe fn free(&mut self, meta: u8) {
+        if meta & WINDOWS_HEAP != 0 {
+            unsafe { ManuallyDrop::drop(&mut self.data.heap) };
         }
     }
 }
-
-impl PartialEq for Windows {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-impl Eq for Windows {}
 
 const PARSE_INLINE_WINDOWS: usize = 16;
 
@@ -530,20 +577,17 @@ impl WindowBuf {
     }
 
     #[inline]
-    fn finish(self) -> Windows {
+    fn finish(self) -> (Windows, u8) {
         if let Some(v) = self.spill {
-            return Windows::Heap(v.into_boxed_slice());
+            return Windows::from_heap(v.into_boxed_slice());
         }
         let n = self.len;
         if n <= INLINE_WINDOWS {
             let mut data = [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS];
             data[..n].copy_from_slice(&self.inline[..n]);
-            Windows::Inline {
-                len: n as u8,
-                data,
-            }
+            Windows::from_inline(data, n as u8)
         } else {
-            Windows::Heap(self.inline[..n].to_vec().into_boxed_slice())
+            Windows::from_heap(self.inline[..n].to_vec().into_boxed_slice())
         }
     }
 }
@@ -552,6 +596,14 @@ impl WindowBuf {
 pub struct OpenHoursInner {
     raw: RawStr,
     windows: Windows,
+    /// Encodes the `Windows` variant and inline window count (see [`WINDOWS_HEAP`]).
+    wmeta: u8,
+    /// `FLAG_EMPTY` / `FLAG_ALWAYS_OPEN`, derived from `windows` at construction.
+    flags: u8,
+    /// True when handles own a strong `Arc` reference to this payload (`parse_uncached`);
+    /// interned/static payloads are kept alive by the pool, so their handles are plain
+    /// non-owning pointers and cloning or dropping them is free.
+    owned: bool,
     /// Lazily built per-minute open bitmask. It is a pure function of `windows`, so
     /// parse-only workloads never allocate or populate it. The pointer is null until
     /// built and then permanently owns one boxed bitmask.
@@ -562,15 +614,13 @@ pub struct OpenHoursInner {
     /// when open). It is a pure function of `windows`, so it is bit-identical to the
     /// former lower-bound search, and being lazy means parse-only workloads never build it.
     succ: AtomicPtr<[u16; MINUTES_PER_WEEK]>,
-    /// `FLAG_EMPTY` / `FLAG_ALWAYS_OPEN`, derived from `windows` at construction.
-    flags: u8,
 }
 
 impl fmt::Debug for OpenHoursInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenHoursInner")
             .field("raw", &self.raw.as_str())
-            .field("windows", &self.windows.as_slice())
+            .field("windows", &self.windows.as_slice(self.wmeta))
             .field("flags", &self.flags)
             .finish()
     }
@@ -581,13 +631,15 @@ impl PartialEq for OpenHoursInner {
     fn eq(&self, other: &Self) -> bool {
         // Lazy tables are pure functions of `windows`; compare only the source fields
         // so equality does not depend on whether a query has run.
-        self.raw == other.raw && self.windows == other.windows
+        self.raw == other.raw
+            && self.windows.as_slice(self.wmeta) == other.windows.as_slice(other.wmeta)
     }
 }
 impl Eq for OpenHoursInner {}
 
 impl Drop for OpenHoursInner {
     fn drop(&mut self) {
+        unsafe { self.windows.free(self.wmeta) };
         let bm = self.bitmask.load(Ordering::Relaxed);
         if !bm.is_null() {
             unsafe { drop(Box::from_raw(bm)) };
@@ -605,18 +657,92 @@ impl std::hash::Hash for OpenHoursInner {
         // The lazy tables are derived from `windows`, so they are excluded to keep
         // hashing deterministic regardless of whether a query has run.
         self.raw.as_str().hash(state);
-        self.windows.as_slice().hash(state);
+        self.windows.as_slice(self.wmeta).hash(state);
     }
 }
 
 /// An interned OSM `opening_hours` schedule.
 ///
-/// The entire payload lives behind a single `Arc`, so cloning an `OpenHours` (as the
-/// `Deserialize` impl does) is one refcount bump. Field access transparently dereferences
-/// into [`OpenHoursInner`], so the hot `bitmask` lookup stays a single indirection.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Handles produced by interning ([`parse_owned`](Self::parse_owned) and `Deserialize`)
+/// are plain copied pointers into the intern pool: cloning or dropping them needs no
+/// atomic refcount traffic. Uncached values (`parse_uncached`) point at a payload marked
+/// `owned`, which holds a strong `Arc` reference. Field access transparently dereferences
+/// into [`OpenHoursInner`].
 pub struct OpenHours {
-    inner: Arc<OpenHoursInner>,
+    inner: *const OpenHoursInner,
+}
+
+// SAFETY: `OpenHoursInner` is immutable after construction (the lazy tables are
+// synchronized with atomics). Interned handles point at pool/static payloads that live
+// forever; owned handles hold a strong `Arc` reference counted atomically.
+unsafe impl Send for OpenHours {}
+unsafe impl Sync for OpenHours {}
+
+impl OpenHours {
+    #[inline(always)]
+    fn interned(ptr: *const OpenHoursInner) -> Self {
+        OpenHours { inner: ptr }
+    }
+
+    #[inline(always)]
+    fn owned_from_arc(arc: Arc<OpenHoursInner>) -> Self {
+        debug_assert!(unsafe { (*Arc::as_ptr(&arc)).owned });
+        OpenHours {
+            inner: Arc::into_raw(arc),
+        }
+    }
+
+    #[inline(always)]
+    fn interned_static(inner: &Arc<OpenHoursInner>) -> Self {
+        Self::interned(Arc::as_ptr(inner))
+    }
+
+    #[inline(always)]
+    fn is_owned(&self) -> bool {
+        unsafe { (*self.inner).owned }
+    }
+}
+
+impl Clone for OpenHours {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        if self.is_owned() {
+            unsafe { Arc::increment_strong_count(self.inner) };
+        }
+        OpenHours { inner: self.inner }
+    }
+}
+
+impl Drop for OpenHours {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.is_owned() {
+            unsafe { Arc::decrement_strong_count(self.inner) };
+        }
+    }
+}
+
+impl PartialEq for OpenHours {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for OpenHours {}
+
+impl std::hash::Hash for OpenHours {
+    #[inline(always)]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
+impl fmt::Debug for OpenHours {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenHours")
+            .field("inner", &**self)
+            .finish()
+    }
 }
 
 impl std::ops::Deref for OpenHours {
@@ -624,7 +750,7 @@ impl std::ops::Deref for OpenHours {
 
     #[inline(always)]
     fn deref(&self) -> &OpenHoursInner {
-        &self.inner
+        unsafe { &*self.inner }
     }
 }
 
@@ -635,6 +761,14 @@ impl OpenHours {
         if let Some(ptr) = Self::cached_ptr(expression) {
             return unsafe { Self::arc_from_interned(ptr) };
         }
+        Self::parse_slow(expression)
+    }
+
+    /// Cache-miss path for [`parse`](Self::parse), kept out of line so the hot hit
+    /// sequence stays small enough to inline into callers.
+    #[cold]
+    #[inline(never)]
+    fn parse_slow(expression: &str) -> Arc<Self> {
         if expression.is_empty() {
             return Arc::clone(&EMPTY);
         }
@@ -658,112 +792,123 @@ impl OpenHours {
         {
             let pool = INTERN_POOL.read();
             if let Some(entry) = pool.get(trimmed) {
-                let ptr = entry.0;
+                let outer = entry.outer_ptr();
+                let inner = entry.inner_ptr();
                 drop(pool);
-                Self::remember(trimmed, ptr);
-                return unsafe { Self::arc_from_interned(ptr) };
+                Self::remember(trimmed, outer, inner);
+                return unsafe { Self::arc_from_interned(outer) };
             }
         }
 
-        let parsed = Arc::new(Self::parse_core(trimmed));
-        let ptr = {
+        let parsed = Self::parse_core(trimmed, false);
+        let (outer, inner) = {
             let mut pool = INTERN_POOL.write();
             if let Some(entry) = pool.get(trimmed) {
-                entry.0
+                (entry.outer_ptr(), entry.inner_ptr())
             } else {
-                let raw = Arc::into_raw(parsed);
-                pool.insert(trimmed.to_string(), Interned(raw));
-                raw
+                let inner_ptr = Arc::as_ptr(&parsed);
+                let outer_arc = Arc::new(OpenHours::interned(inner_ptr));
+                let outer_ptr = Arc::as_ptr(&outer_arc);
+                pool.insert(
+                    trimmed.to_string(),
+                    Interned {
+                        outer: outer_arc,
+                        inner: parsed,
+                    },
+                );
+                (outer_ptr, inner_ptr)
             }
         };
-        Self::remember(trimmed, ptr);
-        unsafe { Self::arc_from_interned(ptr) }
+        Self::remember(trimmed, outer, inner);
+        unsafe { Self::arc_from_interned(outer) }
     }
 
-    /// Like [`parse`](Self::parse), but returns an owned [`OpenHours`] that shares the
-    /// interned payload through a *single* inner-`Arc` clone. On a cache hit this avoids
-    /// the extra `Arc` bump that `(*parse(expr)).clone()` would perform, which is exactly
-    /// the `Deserialize` fast path.
-    #[inline]
+    /// Like [`parse`](Self::parse), but returns an owned [`OpenHours`]. On a cache hit
+    /// this is a plain pointer copy into the intern pool with no refcount traffic, which
+    /// is exactly the `Deserialize` fast path.
+    #[inline(always)]
     pub fn parse_owned(expression: &str) -> Self {
+        if let Some(ptr) = Self::cached_inner_ptr(expression) {
+            return OpenHours::interned(ptr);
+        }
+        Self::parse_owned_slow(expression)
+    }
+
+    /// Cache-miss path for [`parse_owned`](Self::parse_owned).
+    #[cold]
+    #[inline(never)]
+    fn parse_owned_slow(expression: &str) -> Self {
         if let Some(ptr) = Self::cached_ptr(expression) {
-            return OpenHours {
-                inner: unsafe { Arc::clone(&(*ptr).inner) },
-            };
+            let inner = unsafe { Self::inner_of_outer(ptr) };
+            L1_INNER_CACHE.store(inner.cast_mut(), Ordering::Release);
+            return OpenHours::interned(inner);
         }
         if expression.is_empty() {
-            return OpenHours {
-                inner: Arc::clone(&EMPTY.inner),
-            };
+            return Self::interned_static(&EMPTY_INNER);
         }
         if expression.len() == 4 && expression.eq_ignore_ascii_case("24/7") {
-            return OpenHours {
-                inner: Arc::clone(&ALWAYS_OPEN.inner),
-            };
+            return Self::interned_static(&ALWAYS_OPEN_INNER);
         }
 
         let trimmed = Self::trim_ascii_str(expression);
         if trimmed.len() != expression.len() {
             if trimmed.is_empty() {
-                return OpenHours {
-                    inner: Arc::clone(&EMPTY.inner),
-                };
+                return Self::interned_static(&EMPTY_INNER);
             }
             if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
-                return OpenHours {
-                    inner: Arc::clone(&ALWAYS_OPEN.inner),
-                };
+                return Self::interned_static(&ALWAYS_OPEN_INNER);
             }
             if let Some(ptr) = Self::cached_ptr(trimmed) {
-                return OpenHours {
-                    inner: unsafe { Arc::clone(&(*ptr).inner) },
-                };
+                let inner = unsafe { Self::inner_of_outer(ptr) };
+                L1_INNER_CACHE.store(inner.cast_mut(), Ordering::Release);
+                return OpenHours::interned(inner);
             }
         }
 
         {
             let pool = INTERN_POOL.read();
             if let Some(entry) = pool.get(trimmed) {
-                let ptr = entry.0;
+                let outer = entry.outer_ptr();
+                let inner = entry.inner_ptr();
                 drop(pool);
-                Self::remember(trimmed, ptr);
-                return OpenHours {
-                    inner: unsafe { Arc::clone(&(*ptr).inner) },
-                };
+                Self::remember(trimmed, outer, inner);
+                return OpenHours::interned(inner);
             }
         }
 
-        let parsed = Arc::new(Self::parse_core(trimmed));
-        let ptr = {
+        let parsed = Self::parse_core(trimmed, false);
+        let (outer, inner) = {
             let mut pool = INTERN_POOL.write();
             if let Some(entry) = pool.get(trimmed) {
-                entry.0
+                (entry.outer_ptr(), entry.inner_ptr())
             } else {
-                let raw = Arc::into_raw(parsed);
-                pool.insert(trimmed.to_string(), Interned(raw));
-                raw
+                let inner_ptr = Arc::as_ptr(&parsed);
+                let outer_arc = Arc::new(OpenHours::interned(inner_ptr));
+                let outer_ptr = Arc::as_ptr(&outer_arc);
+                pool.insert(
+                    trimmed.to_string(),
+                    Interned {
+                        outer: outer_arc,
+                        inner: parsed,
+                    },
+                );
+                (outer_ptr, inner_ptr)
             }
         };
-        Self::remember(trimmed, ptr);
-        OpenHours {
-            inner: unsafe { Arc::clone(&(*ptr).inner) },
-        }
+        Self::remember(trimmed, outer, inner);
+        OpenHours::interned(inner)
     }
 
     /// Parse without consulting or populating the intern cache.
     pub fn parse_uncached(expression: &str) -> Self {
         let trimmed = Self::trim_ascii_str(expression);
         if trimmed.is_empty() {
-            return OpenHours {
-                inner: Arc::clone(&EMPTY.inner),
-            };
+            return Self::interned_static(&EMPTY_INNER);
         }
         if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
-            return OpenHours {
-                inner: Arc::clone(&ALWAYS_OPEN.inner),
-            };
+            return Self::interned_static(&ALWAYS_OPEN_INNER);
         }
-        Self::parse_core(trimmed)
+        Self::owned_from_arc(Self::parse_core(trimmed, true))
     }
 
     /// Reconstructs an owned `Arc<OpenHours>` from a pool-owned pointer. The intern pool
@@ -773,6 +918,12 @@ impl OpenHours {
     unsafe fn arc_from_interned(ptr: *const OpenHours) -> Arc<OpenHours> {
         unsafe { Arc::increment_strong_count(ptr) };
         unsafe { Arc::from_raw(ptr) }
+    }
+
+    /// Inner payload pointer of an interned outer `OpenHours`.
+    #[inline(always)]
+    unsafe fn inner_of_outer(ptr: *const OpenHours) -> *const OpenHoursInner {
+        unsafe { (*ptr).inner }
     }
 
     /// Looks up `trimmed` in the lock-free L1/L2 pointer caches.
@@ -786,6 +937,13 @@ impl OpenHours {
                 return Some(p);
             }
         }
+        Self::cached_ptr_l2(target)
+    }
+
+    /// L2 fallback for [`cached_ptr`](Self::cached_ptr), kept out of line so the
+    /// single-entry L1 hit stays tiny.
+    #[inline(never)]
+    fn cached_ptr_l2(target: &[u8]) -> Option<*const OpenHours> {
         let h = Self::cache_hash(target);
         let base = (h & (L2_SETS - 1)) * 2;
         for slot in 0..2 {
@@ -794,6 +952,8 @@ impl OpenHours {
                 let oh = unsafe { &*p };
                 if oh.raw.eq_bytes(target) {
                     L1_CACHE.store(p, Ordering::Release);
+                    let inner = unsafe { Self::inner_of_outer(p) };
+                    L1_INNER_CACHE.store(inner.cast_mut(), Ordering::Release);
                     return Some(p);
                 }
             }
@@ -801,15 +961,54 @@ impl OpenHours {
         None
     }
 
-    /// Records a pool-owned pointer in the L1 and L2 caches.
+    /// Inner-payload variant of [`cached_ptr`](Self::cached_ptr): compares the same
+    /// source bytes but returns the `OpenHoursInner` payload directly, skipping the
+    /// outer `OpenHours` indirection on the `parse_owned`/JSON path.
+    #[inline(always)]
+    fn cached_inner_ptr(trimmed: &str) -> Option<*const OpenHoursInner> {
+        let target = trimmed.as_bytes();
+        let p = L1_INNER_CACHE.load(Ordering::Acquire);
+        if !p.is_null() {
+            let inner = unsafe { &*p };
+            if inner.raw.eq_bytes(target) {
+                return Some(p);
+            }
+        }
+        Self::cached_inner_ptr_l2(target)
+    }
+
+    /// L2 fallback for [`cached_inner_ptr`](Self::cached_inner_ptr).
+    #[inline(never)]
+    fn cached_inner_ptr_l2(target: &[u8]) -> Option<*const OpenHoursInner> {
+        let h = Self::cache_hash(target);
+        let base = (h & (L2_SETS - 1)) * 2;
+        for slot in 0..2 {
+            let p = L2_INNER_CACHE[base + slot].load(Ordering::Acquire);
+            if !p.is_null() {
+                let inner = unsafe { &*p };
+                if inner.raw.eq_bytes(target) {
+                    L1_INNER_CACHE.store(p, Ordering::Release);
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Records a pool-owned pointer pair in the L1 and L2 caches.
     #[inline]
-    fn remember(trimmed: &str, ptr: *const OpenHours) {
-        L1_CACHE.store(ptr.cast_mut(), Ordering::Release);
+    fn remember(trimmed: &str, outer: *const OpenHours, inner: *const OpenHoursInner) {
+        L1_CACHE.store(outer.cast_mut(), Ordering::Release);
+        L1_INNER_CACHE.store(inner.cast_mut(), Ordering::Release);
         let h = Self::cache_hash(trimmed.as_bytes());
         let base = (h & (L2_SETS - 1)) * 2;
-        let old = L2_CACHE[base].swap(ptr.cast_mut(), Ordering::AcqRel);
-        if !old.is_null() && old != ptr.cast_mut() {
+        let old = L2_CACHE[base].swap(outer.cast_mut(), Ordering::AcqRel);
+        if !old.is_null() && old != outer.cast_mut() {
             L2_CACHE[base + 1].store(old, Ordering::Release);
+        }
+        let old_inner = L2_INNER_CACHE[base].swap(inner.cast_mut(), Ordering::AcqRel);
+        if !old_inner.is_null() && old_inner != inner.cast_mut() {
+            L2_INNER_CACHE[base + 1].store(old_inner, Ordering::Release);
         }
     }
 
@@ -904,7 +1103,7 @@ impl OpenHours {
     /// Returns the slice of baked disjoint time windows.
     #[inline(always)]
     pub fn windows(&self) -> &[TimeWindow] {
-        self.windows.as_slice()
+        self.windows.as_slice(self.wmeta)
     }
 
     /// Returns true if the schedule is 24/7.
@@ -1046,7 +1245,7 @@ impl OpenHours {
             Self::wrap_add(end, (closed & CHANGE_MASK) as usize)
         };
 
-        let n = self.windows.as_slice().len();
+        let n = self.windows.as_slice(self.wmeta).len();
         for _ in 0..n {
             let e2 = unsafe { *succ.get_unchecked(candidate) };
             let len = (e2 & CHANGE_MASK) as usize;
@@ -1316,7 +1515,7 @@ impl OpenHours {
     #[inline(never)]
     fn init_bitmask(&self) -> &[u64] {
         let mut bm = vec![0u64; BITMASK_WORDS];
-        for w in self.windows.as_slice() {
+        for w in self.windows.as_slice(self.wmeta) {
             Self::apply_bit_range(&mut bm, w.start as usize, w.end as usize, true);
         }
         let boxed: Box<[u64; BITMASK_WORDS]> = bm.into_boxed_slice().try_into().unwrap();
@@ -1356,7 +1555,7 @@ impl OpenHours {
     fn init_succ_table(&self) -> &[u16] {
         let boxed: Box<[u16; MINUTES_PER_WEEK]> = (|| {
             let week = MINUTES_PER_WEEK;
-            let windows: &[TimeWindow] = self.windows.as_slice();
+            let windows: &[TimeWindow] = self.windows.as_slice(self.wmeta);
             let n = windows.len();
             if n == 0 {
                 return vec![0u16; week].into_boxed_slice().try_into().unwrap();
@@ -1403,7 +1602,7 @@ impl OpenHours {
         }
     }
 
-    fn parse_core(expression: &str) -> Self {
+    fn parse_core(expression: &str, owned: bool) -> Arc<OpenHoursInner> {
         // Apply each rule directly as union/subtraction of disjoint windows: the parse
         // cost scales with the number of rules/windows, never with MINUTES_PER_WEEK.
         let mut win_list = WindowBuf::new();
@@ -1466,8 +1665,8 @@ impl OpenHours {
             }
         }
 
-        let windows = win_list.finish();
-        let wslice = windows.as_slice();
+        let (windows, wmeta) = win_list.finish();
+        let wslice = windows.as_slice(wmeta);
         let flags = if wslice.is_empty() {
             FLAG_EMPTY
         } else if wslice.len() == 1
@@ -1478,15 +1677,15 @@ impl OpenHours {
         } else {
             0
         };
-        OpenHours {
-            inner: Arc::new(OpenHoursInner {
-                raw: RawStr::from_str(expression),
-                windows,
-                bitmask: AtomicPtr::new(std::ptr::null_mut()),
-                succ: AtomicPtr::new(std::ptr::null_mut()),
-                flags,
-            }),
-        }
+        Arc::new(OpenHoursInner {
+            raw: RawStr::from_str(expression),
+            windows,
+            wmeta,
+            bitmask: AtomicPtr::new(std::ptr::null_mut()),
+            succ: AtomicPtr::new(std::ptr::null_mut()),
+            flags,
+            owned,
+        })
     }
 
     /// Sets or clears every bit in `[lo, hi)`; `hi <= MINUTES_PER_WEEK`.
@@ -1838,7 +2037,7 @@ impl<'de> Deserialize<'de> for OpenHours {
                 E: de::Error,
             {
                 // serde_json hands a borrowed `&'de str` for an unescaped JSON string;
-                // decode it through the same cache-backed single-clone path.
+                // decode it through the same cache-backed, refcount-free interning path.
                 Ok(OpenHours::parse_owned(value))
             }
         }
