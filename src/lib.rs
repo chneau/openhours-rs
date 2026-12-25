@@ -22,32 +22,67 @@ const FLAG_MASK: u8 = FLAG_EMPTY | FLAG_ALWAYS_OPEN;
 /// `OpenHoursInner::state` bits. Owned payloads (only reachable through handles, not the
 /// intern pool) defer their first lazy-table query to a direct window scan so one-shot
 /// `parse_uncached` callers do not pay to materialize week-sized tables; a second query
-/// builds the table as usual. `STATE_JSON_PLAIN` records that the stored expression can
-/// be embedded directly between quotes in JSON without escaping, which lets the direct
-/// JSON decoder accept a content-matched cache hit without rescanning the bytes.
+/// builds the table as usual.
 const STATE_OWNED: u8 = 1;
 const STATE_BITMASK_USED: u8 = 2;
 const STATE_TABLE_USED: u8 = 4;
-const STATE_JSON_PLAIN: u8 = 8;
 
 /// High bit of a packed query-table entry: set when the week-minute is open.
 const OPEN_FLAG: u64 = 1 << 63;
-/// Minutes to the next state change: the window end for an open minute, or the
-/// next window start for a closed minute (`<= MINUTES_PER_WEEK`).
-const DIST_MASK: u64 = 0x3fff;
-/// For an open minute: minutes until the next window starts after the current
-/// open run ends (week-wrapped, `1..=MINUTES_PER_WEEK`).
-const NEXT_START_SHIFT: u32 = 14;
-/// For both states: the full length in minutes of the next window start that the
+/// All packed query-table fields are in seconds (`<= MINUTES_PER_WEEK * 60 = 604800`),
+/// which fits 20 bits, so none of the query paths need to multiply by 60 again.
+const SEC_FIELD_BITS: u32 = 20;
+const SEC_MASK: u64 = (1u64 << SEC_FIELD_BITS) - 1;
+/// Seconds to the next state change: the window end for an open minute, or the
+/// next window start for a closed minute (`<= MINUTES_PER_WEEK * 60`).
+/// (Stored in bits `0..20`.)
+/// For an open minute: seconds until the next window starts after the current
+/// open run ends (week-wrapped, `60..=MINUTES_PER_WEEK * 60`).
+const NEXT_START_SHIFT: u32 = SEC_FIELD_BITS;
+/// For both states: the full length in seconds of the next window start that the
 /// query should consider (the extended wrap-around run for the last window).
-const NEXT_LEN_SHIFT: u32 = 28;
-const NEXT_FIELD_MASK: u64 = 0x3fff;
+const NEXT_LEN_SHIFT: u32 = 2 * SEC_FIELD_BITS;
 
 /// Inline key capacity of a cache entry. Together with both payload pointers and the
 /// length tag this fills exactly one 64-byte allocation, so the common case compares
 /// and returns without following a pointer into the payload or its heap string.
 const KEY_INLINE: usize = 46;
 const KEY_LONG: u16 = u16::MAX;
+/// High bit of the inline length: set when the stored expression cannot be embedded
+/// verbatim between JSON string quotes (it contains a quote, backslash or control byte).
+/// Lengths are `<= KEY_INLINE`, so the bit is free and keeps the flag in the same word
+/// the hit path already compares.
+const KEY_NOT_JSON: u16 = 0x8000;
+
+const fn day_pair_index(a: u8, b: u8) -> usize {
+    ((a - b'a') as usize) * 26 + (b - b'a') as usize
+}
+
+/// Maps two ASCII weekday letters (lowercased via `| 0x20`) to Monday=0..Sunday=6,
+/// with `u8::MAX` for any other pair.
+const DAY_PAIR: [u8; 26 * 26] = {
+    let mut t = [u8::MAX; 26 * 26];
+    t[day_pair_index(b'm', b'o')] = 0;
+    t[day_pair_index(b't', b'u')] = 1;
+    t[day_pair_index(b'w', b'e')] = 2;
+    t[day_pair_index(b't', b'h')] = 3;
+    t[day_pair_index(b'f', b'r')] = 4;
+    t[day_pair_index(b's', b'a')] = 5;
+    t[day_pair_index(b's', b'u')] = 6;
+    t
+};
+
+/// Popcount for the 7-bit weekday masks used by the parser (avoids the SWAR
+/// sequence LLVM emits for `u8::count_ones` on baseline x86-64).
+const POPCOUNT7: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = (i as u8).count_ones() as u8;
+        i += 1;
+    }
+    t
+};
 
 /// Pool-owned immutable cache entry for one interned expression. The pool never removes
 /// or drops entries, so this allocation stays alive for the process lifetime and can be
@@ -73,23 +108,31 @@ impl Interned {
     fn new(key: &str, outer: *const OpenHours, inner: *const OpenHoursInner) -> Self {
         let bytes = key.as_bytes();
         let mut buf = [0u8; KEY_INLINE];
+        let json_flag = if OpenHours::is_json_plain(bytes) { 0 } else { KEY_NOT_JSON };
         let key_len = if bytes.len() <= KEY_INLINE {
             buf[..bytes.len()].copy_from_slice(bytes);
-            bytes.len() as u16
+            bytes.len() as u16 | json_flag
         } else {
             let boxed: Box<[u8]> = bytes.into();
             let raw = Box::into_raw(boxed);
             let ptr = raw as *mut u8;
             buf[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
             buf[8..16].copy_from_slice(&bytes.len().to_ne_bytes());
-            KEY_LONG
+            KEY_LONG | json_flag
         };
         Interned { outer, inner, key_len, key: buf }
     }
 
+    /// True when the key bytes can be embedded verbatim between JSON string quotes, so a
+    /// matched `from_json` payload needs no unescaping or re-validation.
+    #[inline(always)]
+    fn is_json_plain(&self) -> bool {
+        self.key_len & KEY_NOT_JSON == 0
+    }
+
     #[inline(always)]
     fn key_eq(&self, target: &[u8]) -> bool {
-        let n = self.key_len as usize;
+        let n = (self.key_len & !KEY_NOT_JSON) as usize;
         if n != KEY_LONG as usize {
             n == target.len() && OpenHours::bytes_eq(&self.key[..n], target)
         } else {
@@ -106,7 +149,7 @@ impl Interned {
 
 impl Drop for Interned {
     fn drop(&mut self) {
-        if self.key_len == KEY_LONG {
+        if self.key_len & !KEY_NOT_JSON == KEY_LONG {
             let ptr = usize::from_ne_bytes(self.key[..8].try_into().unwrap()) as *mut u8;
             let len = usize::from_ne_bytes(self.key[8..16].try_into().unwrap());
             unsafe {
@@ -129,16 +172,12 @@ struct PoolEntry {
 static INTERN_POOL: LazyLock<RwLock<FxHashMap<String, PoolEntry>>> =
     LazyLock::new(|| RwLock::new(FxHashMap::default()));
 
-/// Direct-mapped single-entry L1 cache of pool-owned entry pointers for `parse`.
+/// Direct-mapped single-entry L1 cache of pool-owned entry pointers for `parse`,
+/// `parse_owned` and `from_json`.
 static L1_CACHE: AtomicPtr<Interned> = AtomicPtr::new(std::ptr::null_mut());
-/// Direct-mapped L1 cache pointing straight at the inner payload for
-/// `parse_owned`/`Deserialize`, avoiding the entry indirection on that hit path.
-static L1_INNER_CACHE: AtomicPtr<OpenHoursInner> = AtomicPtr::new(std::ptr::null_mut());
 const L2_SETS: usize = 128;
-/// Small 2-way set-associative L2 caches in front of the global pool map.
+/// Small 2-way set-associative L2 cache in front of the global pool map.
 static L2_CACHE: [AtomicPtr<Interned>; L2_SETS * 2] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
-static L2_INNER_CACHE: [AtomicPtr<OpenHoursInner>; L2_SETS * 2] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
 
 static ALWAYS_OPEN_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
@@ -169,7 +208,7 @@ static ALWAYS_OPEN_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
         wmeta,
         bitmask: AtomicPtr::new(bm_ptr),
         succ: AtomicPtr::new(std::ptr::null_mut()),
-        state: AtomicU8::new(STATE_JSON_PLAIN),
+        state: AtomicU8::new(0),
     })
 });
 
@@ -190,7 +229,7 @@ static EMPTY_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
         wmeta,
         bitmask: AtomicPtr::new(bm_ptr),
         succ: AtomicPtr::new(std::ptr::null_mut()),
-        state: AtomicU8::new(STATE_JSON_PLAIN),
+        state: AtomicU8::new(0),
     })
 });
 
@@ -235,7 +274,9 @@ impl RawStr {
             data: [0u8; RAW_DATA],
         };
         if n <= INLINE_RAW {
-            rs.data[..n].copy_from_slice(s.as_bytes());
+            // Copy at most 17 bytes with overlapping fixed-width loads/stores; a
+            // runtime-length `copy_from_slice` lowers to an out-of-line `memcpy` call.
+            unsafe { Self::copy_inline(rs.data.as_mut_ptr(), s.as_ptr(), n) };
             rs.data[INLINE_RAW] = n as u8;
         } else {
             let ptr = Box::into_raw(Box::<str>::from(s)) as *mut u8;
@@ -244,6 +285,34 @@ impl RawStr {
             rs.data[INLINE_RAW] = RAW_HEAP;
         }
         rs
+    }
+
+    /// Copies `n <= INLINE_RAW` bytes without reading outside `src[..n]` or writing
+    /// outside `dst[..n]`. Overlapping loads/stores cover the tail.
+    #[inline(always)]
+    unsafe fn copy_inline(dst: *mut u8, src: *const u8, n: usize) {
+        unsafe {
+            if n >= 16 {
+                (dst as *mut u128).write_unaligned((src as *const u128).read_unaligned());
+                if n > 16 {
+                    *dst.add(16) = *src.add(16);
+                }
+            } else if n >= 8 {
+                (dst as *mut u64).write_unaligned((src as *const u64).read_unaligned());
+                (dst.add(n - 8) as *mut u64)
+                    .write_unaligned((src.add(n - 8) as *const u64).read_unaligned());
+            } else if n >= 4 {
+                (dst as *mut u32).write_unaligned((src as *const u32).read_unaligned());
+                (dst.add(n - 4) as *mut u32)
+                    .write_unaligned((src.add(n - 4) as *const u32).read_unaligned());
+            } else if n >= 2 {
+                (dst as *mut u16).write_unaligned((src as *const u16).read_unaligned());
+                (dst.add(n - 2) as *mut u16)
+                    .write_unaligned((src.add(n - 2) as *const u16).read_unaligned());
+            } else if n == 1 {
+                *dst = *src;
+            }
+        }
     }
 
     #[inline(always)]
@@ -270,23 +339,6 @@ impl RawStr {
             let ptr = self.heap_ptr();
             let n = self.heap_len();
             unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, n)) }
-        }
-    }
-
-    #[inline(always)]
-    fn eq_bytes(&self, target: &[u8]) -> bool {
-        let tag = self.tag();
-        if tag != RAW_HEAP {
-            let n = tag as usize;
-            n == target.len() && OpenHours::bytes_eq(&self.data[..n], target)
-        } else {
-            let n = self.heap_len();
-            if n != target.len() {
-                return false;
-            }
-            let ptr = self.heap_ptr();
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
-            OpenHours::bytes_eq(bytes, target)
         }
     }
 
@@ -972,8 +1024,8 @@ impl OpenHours {
     /// is exactly the `Deserialize` fast path.
     #[inline(always)]
     pub fn parse_owned(expression: &str) -> Self {
-        if let Some(ptr) = Self::cached_inner_ptr(expression) {
-            return OpenHours::interned(ptr);
+        if let Some(entry) = Self::cached_entry(expression) {
+            return OpenHours::interned(unsafe { (*entry).inner });
         }
         Self::parse_owned_slow(expression)
     }
@@ -1061,13 +1113,11 @@ impl OpenHours {
         let bytes = json.as_bytes();
         let n = bytes.len();
         if n >= 2 && bytes[0] == b'"' && bytes[n - 1] == b'"' {
-            let p = L1_INNER_CACHE.load(Ordering::Acquire);
+            let p = L1_CACHE.load(Ordering::Acquire);
             if !p.is_null() {
-                let inner = unsafe { &*p };
-                if inner.state.load(Ordering::Relaxed) & STATE_JSON_PLAIN != 0
-                    && inner.raw.eq_bytes(&bytes[1..n - 1])
-                {
-                    return Ok(Self::interned(p));
+                let entry = unsafe { &*p };
+                if entry.is_json_plain() && entry.key_eq(&bytes[1..n - 1]) {
+                    return Ok(Self::interned(entry.inner));
                 }
             }
         }
@@ -1119,38 +1169,6 @@ impl OpenHours {
         Self::cached_entry_l2(target)
     }
 
-    /// Inner-payload cache hit path for `parse_owned`/`Deserialize`: compares the
-    /// expression bytes in the payload itself, avoiding the outer/entry indirection.
-    #[inline(always)]
-    fn cached_inner_ptr(trimmed: &str) -> Option<*const OpenHoursInner> {
-        let target = trimmed.as_bytes();
-        let p = L1_INNER_CACHE.load(Ordering::Acquire);
-        if !p.is_null() {
-            let inner = unsafe { &*p };
-            if inner.raw.eq_bytes(target) {
-                return Some(p);
-            }
-        }
-        Self::cached_inner_ptr_l2(target)
-    }
-
-    #[inline(never)]
-    fn cached_inner_ptr_l2(target: &[u8]) -> Option<*const OpenHoursInner> {
-        let h = Self::cache_hash(target);
-        let base = (h & (L2_SETS - 1)) * 2;
-        for slot in 0..2 {
-            let p = L2_INNER_CACHE[base + slot].load(Ordering::Acquire);
-            if !p.is_null() {
-                let inner = unsafe { &*p };
-                if inner.raw.eq_bytes(target) {
-                    L1_INNER_CACHE.store(p, Ordering::Release);
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-
     /// L2 fallback for [`cached_entry`](Self::cached_entry), kept out of line so the
     /// single-entry L1 hit stays tiny.
     #[inline(never)]
@@ -1173,18 +1191,12 @@ impl OpenHours {
     /// Records a pool-owned entry pointer in the L1 and L2 caches.
     #[inline]
     fn remember(trimmed: &str, entry: *const Interned) {
-        let inner = unsafe { (*entry).inner };
         L1_CACHE.store(entry.cast_mut(), Ordering::Release);
-        L1_INNER_CACHE.store(inner.cast_mut(), Ordering::Release);
         let h = Self::cache_hash(trimmed.as_bytes());
         let base = (h & (L2_SETS - 1)) * 2;
         let old = L2_CACHE[base].swap(entry.cast_mut(), Ordering::AcqRel);
         if !old.is_null() && old != entry.cast_mut() {
             L2_CACHE[base + 1].store(old, Ordering::Release);
-        }
-        let old_inner = L2_INNER_CACHE[base].swap(inner.cast_mut(), Ordering::AcqRel);
-        if !old_inner.is_null() && old_inner != inner.cast_mut() {
-            L2_INNER_CACHE[base + 1].store(old_inner, Ordering::Release);
         }
     }
 
@@ -1228,22 +1240,31 @@ impl OpenHours {
                 if Self::load_u128(ap) != Self::load_u128(bp) {
                     return false;
                 }
-                if n > 16 {
-                    let mut i = 16;
-                    while i + 16 <= n {
-                        if Self::load_u128(ap.add(i)) != Self::load_u128(bp.add(i)) {
-                            return false;
-                        }
-                        i += 16;
-                    }
-                    if i < n {
-                        let tail = n - 16;
-                        if Self::load_u128(ap.add(tail)) != Self::load_u128(bp.add(tail)) {
-                            return false;
-                        }
-                    }
+                if n <= 16 {
+                    return true;
                 }
-                true
+                if n <= 32 {
+                    // The trailing 16 bytes overlap the first chunk and cover 16..n.
+                    let tail = n - 16;
+                    return Self::load_u128(ap.add(tail)) == Self::load_u128(bp.add(tail));
+                }
+                if Self::load_u128(ap.add(16)) != Self::load_u128(bp.add(16)) {
+                    return false;
+                }
+                if n <= 48 {
+                    // First two chunks plus a tail starting at n-16 <= 32.
+                    let tail = n - 16;
+                    return Self::load_u128(ap.add(tail)) == Self::load_u128(bp.add(tail));
+                }
+                let mut i = 32;
+                while i + 16 < n {
+                    if Self::load_u128(ap.add(i)) != Self::load_u128(bp.add(i)) {
+                        return false;
+                    }
+                    i += 16;
+                }
+                let tail = n - 16;
+                Self::load_u128(ap.add(tail)) == Self::load_u128(bp.add(tail))
             } else if n >= 8 {
                 Self::load_u64(ap) == Self::load_u64(bp)
                     && Self::load_u64(ap.add(n - 8)) == Self::load_u64(bp.add(n - 8))
@@ -1382,7 +1403,7 @@ impl OpenHours {
         if e & OPEN_FLAG != 0 {
             return Some(Duration::zero());
         }
-        Some(Self::duration_minus_sub((e & DIST_MASK) as usize, sub_seconds, sub_nanos))
+        Some(Self::duration_from_secs((e & SEC_MASK) as i64 - sub_seconds, sub_nanos))
     }
 
     /// Raw query-table entry for week-minute `t`, building (or scanning for the first
@@ -1401,10 +1422,11 @@ impl OpenHours {
     fn entry_cold(&self, t: usize) -> u64 {
         if self.defer_first_table(STATE_TABLE_USED) {
             let (open, dist) = Self::next_state_windows(self.windows.as_slice(self.wmeta), t);
+            let dist_secs = dist as u64 * 60;
             return if open {
-                OPEN_FLAG | dist as u64
+                OPEN_FLAG | dist_secs
             } else {
-                dist as u64
+                dist_secs
             };
         }
         let succ = self.init_succ_table();
@@ -1418,23 +1440,23 @@ impl OpenHours {
         from: &DateTime<Tz>,
         required: Duration,
     ) -> Option<Duration> {
-        let (diff_min, sub_seconds, sub_nanos) =
-            self.wait_minutes_for_duration(from, required)?;
-        if diff_min == 0 {
+        let (wait_secs, sub_seconds, sub_nanos) =
+            self.wait_seconds_for_duration(from, required)?;
+        if wait_secs == 0 {
             Some(Duration::zero())
         } else {
-            Some(Self::duration_minus_sub(diff_min, sub_seconds, sub_nanos))
+            Some(Self::duration_from_secs(wait_secs - sub_seconds, sub_nanos))
         }
     }
 
-    /// Shared duration search: returns `(wait_minutes, sub_seconds, sub_nanos)`, where
-    /// `wait_minutes == 0` means "start now". Pure function of the successor table.
+    /// Shared duration search: returns `(wait_seconds, sub_seconds, sub_nanos)`, where
+    /// `wait_seconds == 0` means "start now". Pure function of the successor table.
     #[inline(always)]
-    fn wait_minutes_for_duration<Tz: TimeZone>(
+    fn wait_seconds_for_duration<Tz: TimeZone>(
         &self,
         from: &DateTime<Tz>,
         required: Duration,
-    ) -> Option<(usize, i64, i64)> {
+    ) -> Option<(i64, i64, i64)> {
         let flags = self.wmeta & FLAG_MASK;
         if flags == FLAG_EMPTY {
             return None;
@@ -1446,18 +1468,23 @@ impl OpenHours {
         // overflowing durations start now, and durations over a week return None.
         // The 1..=week_secs range (and sub-second positives) is the hot case; its
         // nanosecond form is only materialized when an open run is actually checked.
-        if req_secs <= 0 {
-            if req_secs < 0 || req_sub <= 0 {
-                return Some((0, 0, 0));
-            }
-        } else if req_secs > week_secs {
-            const MAX_WHOLE_SECS: i64 = i64::MAX / 1_000_000_000;
-            if req_secs > MAX_WHOLE_SECS {
-                return Some((0, 0, 0));
-            }
-            match (req_secs * 1_000_000_000).checked_add(req_sub) {
-                Some(n) if n > 0 => return None,
-                _ => return Some((0, 0, 0)),
+        // `req_secs.wrapping_sub(1) < week_secs` matches exactly `1..=week_secs`, so
+        // the hot range takes a single unsigned compare and the rest (zero, negative,
+        // over-a-week) shares the cold validation below.
+        if !(req_secs as u64).wrapping_sub(1) < week_secs as u64 {
+            if req_secs <= 0 {
+                if req_secs < 0 || req_sub <= 0 {
+                    return Some((0, 0, 0));
+                }
+            } else {
+                const MAX_WHOLE_SECS: i64 = i64::MAX / 1_000_000_000;
+                if req_secs > MAX_WHOLE_SECS {
+                    return Some((0, 0, 0));
+                }
+                match (req_secs * 1_000_000_000).checked_add(req_sub) {
+                    Some(n) if n > 0 => return None,
+                    _ => return Some((0, 0, 0)),
+                }
             }
         }
 
@@ -1468,15 +1495,15 @@ impl OpenHours {
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(from);
         let p = self.succ.load(Ordering::Acquire);
         let succ = if p.is_null() {
-            return self.wait_minutes_cold(t, sub_seconds, sub_nanos, req_secs, req_sub);
+            return self.wait_seconds_cold(t, sub_seconds, sub_nanos, req_secs, req_sub);
         } else {
             unsafe { std::slice::from_raw_parts(p.cast::<u64>(), MINUTES_PER_WEEK) }
         };
-        self.wait_minutes_with_table(succ, t, sub_seconds, sub_nanos, req_secs, req_sub)
+        self.wait_seconds_with_table(succ, t, sub_seconds, sub_nanos, req_secs, req_sub)
     }
 
     #[inline(always)]
-    fn wait_minutes_with_table(
+    fn wait_seconds_with_table(
         &self,
         succ: &[u64],
         t: usize,
@@ -1484,13 +1511,13 @@ impl OpenHours {
         sub_nanos: i64,
         req_secs: i64,
         req_sub: i64,
-    ) -> Option<(usize, i64, i64)> {
+    ) -> Option<(i64, i64, i64)> {
         let e = unsafe { *succ.get_unchecked(t) };
-        let dist = (e & DIST_MASK) as usize;
+        let dist_secs = (e & SEC_MASK) as i64;
         let open = e & OPEN_FLAG != 0;
 
         if open {
-            let rem_secs = dist as i64 * 60 - sub_seconds;
+            let rem_secs = dist_secs - sub_seconds;
             // Exact comparison of `rem_secs - sub_nanos/1e9` against
             // `req_secs + req_sub/1e9`; whole-second inputs skip the scaling.
             let fits = if req_sub == 0 && sub_nanos == 0 {
@@ -1504,34 +1531,35 @@ impl OpenHours {
         }
         // First candidate window start after the current open run (or the next start
         // when closed), with its full effective length, both packed in this entry.
-        let (wait, next_len) = if open {
+        let (wait_secs, next_len_secs) = if open {
             (
-                ((e >> NEXT_START_SHIFT) & NEXT_FIELD_MASK) as usize,
-                ((e >> NEXT_LEN_SHIFT) & NEXT_FIELD_MASK) as usize,
+                ((e >> NEXT_START_SHIFT) & SEC_MASK) as i64,
+                ((e >> NEXT_LEN_SHIFT) & SEC_MASK) as i64,
             )
         } else {
             (
-                dist,
-                ((e >> NEXT_LEN_SHIFT) & NEXT_FIELD_MASK) as usize,
+                dist_secs,
+                ((e >> NEXT_LEN_SHIFT) & SEC_MASK) as i64,
             )
         };
-        if next_len as i64 * 60 >= req_secs {
-            return Some((wait, sub_seconds, sub_nanos));
+        if next_len_secs >= req_secs {
+            return Some((wait_secs, sub_seconds, sub_nanos));
         }
 
         // Walk the remaining window starts (at most one full week's worth).
         let n = self.windows.as_slice(self.wmeta).len();
-        let mut candidate = Self::wrap_add(t, wait);
+        let mut candidate = Self::wrap_add(t, (wait_secs / 60) as usize);
         for _ in 1..n {
-            let step = ((unsafe { *succ.get_unchecked(candidate) } >> NEXT_START_SHIFT)
-                & NEXT_FIELD_MASK) as usize;
+            let step = (((unsafe { *succ.get_unchecked(candidate) } >> NEXT_START_SHIFT)
+                & SEC_MASK)
+                / 60) as usize;
             candidate = Self::wrap_add(candidate, step);
-            let len = (unsafe { *succ.get_unchecked(candidate) } & DIST_MASK) as usize;
-            if len as i64 * 60 >= req_secs {
+            let len_secs = (unsafe { *succ.get_unchecked(candidate) } & SEC_MASK) as i64;
+            if len_secs >= req_secs {
                 let total = candidate - t
                     + (MINUTES_PER_WEEK
                         & 0usize.wrapping_sub((candidate <= t) as usize));
-                return Some((total, sub_seconds, sub_nanos));
+                return Some((total as i64 * 60, sub_seconds, sub_nanos));
             }
         }
         None
@@ -1539,30 +1567,30 @@ impl OpenHours {
 
     #[cold]
     #[inline(never)]
-    fn wait_minutes_cold(
+    fn wait_seconds_cold(
         &self,
         t: usize,
         sub_seconds: i64,
         sub_nanos: i64,
         req_secs: i64,
         req_sub: i64,
-    ) -> Option<(usize, i64, i64)> {
+    ) -> Option<(i64, i64, i64)> {
         if self.defer_first_table(STATE_TABLE_USED) {
-            return self.wait_minutes_windows(t, sub_seconds, sub_nanos, req_secs, req_sub);
+            return self.wait_seconds_windows(t, sub_seconds, sub_nanos, req_secs, req_sub);
         }
         let succ = self.init_succ_table();
-        self.wait_minutes_with_table(succ, t, sub_seconds, sub_nanos, req_secs, req_sub)
+        self.wait_seconds_with_table(succ, t, sub_seconds, sub_nanos, req_secs, req_sub)
     }
 
     /// Reference-equivalent window scan used on the first query of an owned payload.
-    fn wait_minutes_windows(
+    fn wait_seconds_windows(
         &self,
         t: usize,
         sub_seconds: i64,
         sub_nanos: i64,
         req_secs: i64,
         req_sub: i64,
-    ) -> Option<(usize, i64, i64)> {
+    ) -> Option<(i64, i64, i64)> {
         let w = self.windows.as_slice(self.wmeta);
         let n = w.len();
         let week = MINUTES_PER_WEEK;
@@ -1594,7 +1622,7 @@ impl OpenHours {
                     return Some((0, sub_seconds, sub_nanos));
                 }
             } else if ee - st >= req_minutes {
-                return Some((st - t, sub_seconds, sub_nanos));
+                return Some(((st - t) as i64 * 60, sub_seconds, sub_nanos));
             }
         }
         for i in 0..n {
@@ -1602,7 +1630,7 @@ impl OpenHours {
             let ee = eff_end(i);
             if ee - st >= req_minutes {
                 let wait = (week - t) + st;
-                return Some((wait, sub_seconds, sub_nanos));
+                return Some((wait as i64 * 60, sub_seconds, sub_nanos));
             }
         }
         None
@@ -1617,12 +1645,12 @@ impl OpenHours {
     /// Returns the exact timestamp when a job of duration `duration` can start.
     #[inline(always)]
     pub fn when<Tz: TimeZone>(&self, from: &DateTime<Tz>, duration: Duration) -> Option<DateTime<Tz>> {
-        let (diff_min, sub_seconds, sub_nanos) =
-            self.wait_minutes_for_duration(from, duration)?;
-        if diff_min == 0 {
+        let (wait_secs, sub_seconds, _sub_nanos) =
+            self.wait_seconds_for_duration(from, duration)?;
+        if wait_secs == 0 {
             Some(from.clone())
         } else {
-            Self::add_minutes_fast(from, diff_min, sub_seconds, sub_nanos)
+            Self::add_seconds_fast(from, wait_secs - sub_seconds)
         }
     }
 
@@ -1638,12 +1666,12 @@ impl OpenHours {
             };
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
+        let (t, sub_seconds, _sub_nanos) = Self::week_minute_and_sub_seconds(dt);
         let e = self.entry_at(t);
         if e & OPEN_FLAG == 0 {
             return None;
         }
-        Self::add_minutes_fast(dt, (e & DIST_MASK) as usize, sub_seconds, sub_nanos)
+        Self::add_seconds_fast(dt, (e & SEC_MASK) as i64 - sub_seconds)
     }
 
     /// Returns (is_currently_open, duration_until_next_state_change).
@@ -1661,7 +1689,7 @@ impl OpenHours {
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
         let e = self.entry_at(t);
         let open = e & OPEN_FLAG != 0;
-        (open, Self::duration_minus_sub((e & DIST_MASK) as usize, sub_seconds, sub_nanos))
+        (open, Self::duration_from_secs((e & SEC_MASK) as i64 - sub_seconds, sub_nanos))
     }
 
     /// Returns (is_currently_open, next_transition_timestamp).
@@ -1676,10 +1704,10 @@ impl OpenHours {
             };
         }
 
-        let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(dt);
+        let (t, sub_seconds, _sub_nanos) = Self::week_minute_and_sub_seconds(dt);
         let e = self.entry_at(t);
         let open = e & OPEN_FLAG != 0;
-        let next_dt = Self::add_minutes_fast(dt, (e & DIST_MASK) as usize, sub_seconds, sub_nanos)
+        let next_dt = Self::add_seconds_fast(dt, (e & SEC_MASK) as i64 - sub_seconds)
             .unwrap_or_else(|| dt.clone());
         (open, next_dt)
     }
@@ -1709,66 +1737,20 @@ impl OpenHours {
         }
     }
 
-    /// Fast timezone-aware transition construction: adds `diff_min` whole minutes minus
-    /// the query instant's sub-minute remainder to `from`'s UTC datetime.
+    /// Fast timezone-aware transition construction: adds `base_secs` whole seconds
+    /// (already offset by the query instant's sub-minute remainder) to `from`'s UTC
+    /// datetime. The target's nanosecond field is zero.
     #[inline(always)]
-    fn add_minutes_fast<Tz: TimeZone>(
+    fn add_seconds_fast<Tz: TimeZone>(
         from: &DateTime<Tz>,
-        diff_min: usize,
-        sub_seconds: i64,
-        sub_nanos: i64,
+        base_secs: i64,
     ) -> Option<DateTime<Tz>> {
         let naive = from.naive_utc();
         let time = naive.time();
-        let frac = time.nanosecond();
-        debug_assert!(diff_min >= 1);
-        if frac == 0 && sub_nanos == 0 {
-            // `diff_min >= 1` and `sub_seconds < 60`, so `base >= 1`: the sum stays
-            // positive and `secs` cannot wrap.
-            let base = diff_min as i64 * 60 - sub_seconds;
-            let secs = time.num_seconds_from_midnight() + base as u32;
-            let carry = secs / 86_400;
-            let tod = secs - carry * 86_400;
-            let date = naive.date();
-            let new_date = match carry {
-                0 => date,
-                1 => date.succ_opt()?,
-                _ => {
-                    // Every wait is bounded by one week, so `carry <= 7`.
-                    let mut d = date;
-                    for _ in 0..carry {
-                        d = d.succ_opt()?;
-                    }
-                    d
-                }
-            };
-            // `tod < 86_400` and the nanosecond field is zero.
-            let new_time = unsafe {
-                NaiveTime::from_num_seconds_from_midnight_opt(tod, 0).unwrap_unchecked()
-            };
-            let new_naive = NaiveDateTime::new(new_date, new_time);
-            return Some(from.timezone().from_utc_datetime(&new_naive));
-        } else if frac >= 1_000_000_000 {
-            return from.clone().checked_add_signed(Self::duration_minus_sub(
-                diff_min,
-                sub_seconds,
-                sub_nanos,
-            ));
-        }
-        // `diff_min >= 1` for every caller, so the whole-second sum stays non-negative
-        // and fits in `u32`; staying unsigned keeps the day split a cheap 32-bit mul-shift.
-        let base = diff_min as i64 * 60 - sub_seconds;
-        let (add_secs, add_nanos) = if sub_nanos == 0 {
-            (base, 0u32)
-        } else {
-            (base - 1, (1_000_000_000 - sub_nanos) as u32)
-        };
-        let mut secs = time.num_seconds_from_midnight().wrapping_add(add_secs as u32);
-        let mut nanos = frac + add_nanos;
-        if nanos >= 1_000_000_000 {
-            nanos -= 1_000_000_000;
-            secs = secs.wrapping_add(1);
-        }
+        debug_assert!(base_secs >= 1 && base_secs <= (MINUTES_PER_WEEK * 60) as i64);
+        // `base_secs` is a positive wait of at most one week, so `tod + base_secs`
+        // stays positive and fits in `u32`.
+        let secs = time.num_seconds_from_midnight() + base_secs as u32;
         let carry = secs / 86_400;
         let tod = secs - carry * 86_400;
         let date = naive.date();
@@ -1776,6 +1758,7 @@ impl OpenHours {
             0 => date,
             1 => date.succ_opt()?,
             _ => {
+                // Every wait is bounded by one week, so `carry <= 7`.
                 let mut d = date;
                 for _ in 0..carry {
                     d = d.succ_opt()?;
@@ -1783,10 +1766,9 @@ impl OpenHours {
                 d
             }
         };
-        // `tod < 86_400` and the normalized nanos are `< 1e9`.
-        let new_time = unsafe {
-            NaiveTime::from_num_seconds_from_midnight_opt(tod, nanos).unwrap_unchecked()
-        };
+        // `tod < 86_400` and the nanosecond field is zero.
+        let new_time =
+            unsafe { NaiveTime::from_num_seconds_from_midnight_opt(tod, 0).unwrap_unchecked() };
         let new_naive = NaiveDateTime::new(new_date, new_time);
         Some(from.timezone().from_utc_datetime(&new_naive))
     }
@@ -1936,12 +1918,13 @@ impl OpenHours {
             // A run ending at the week end wraps into the leading window. Always-open
             // schedules take the flag fast paths, so `n >= 2` holds for a real wrap.
             let wrap = n >= 2 && last_ends && first_zero;
-            let eff_len = |j: usize| -> usize {
-                if wrap && j == n - 1 {
+            let eff_len_secs = |j: usize| -> u64 {
+                let minutes = if wrap && j == n - 1 {
                     (week - windows[j].start as usize) + windows[0].end as usize
                 } else {
                     windows[j].end as usize - windows[j].start as usize
-                }
+                };
+                minutes as u64 * 60
             };
             // Open minutes.
             for i in 0..n {
@@ -1960,10 +1943,10 @@ impl OpenHours {
                 } else {
                     (0, week + windows[0].start as usize)
                 };
-                let next_bits = (eff_len(next_idx) as u64) << NEXT_LEN_SHIFT;
+                let next_bits = eff_len_secs(next_idx) << NEXT_LEN_SHIFT;
                 for m in start..end {
-                    let dist = (eff_end_abs - m) as u64;
-                    let next_start = (next_start_abs - m) as u64;
+                    let dist = (eff_end_abs - m) as u64 * 60;
+                    let next_start = (next_start_abs - m) as u64 * 60;
                     tbl[m] = OPEN_FLAG
                         | dist
                         | (next_start << NEXT_START_SHIFT)
@@ -1982,18 +1965,18 @@ impl OpenHours {
                 } else {
                     (week, 0, week + windows[0].start as usize)
                 };
-                let next_bits = (eff_len(next_idx) as u64) << NEXT_LEN_SHIFT;
+                let next_bits = eff_len_secs(next_idx) << NEXT_LEN_SHIFT;
                 for m in gap_start..gap_end {
-                    tbl[m] = ((next_abs - m) as u64) | next_bits;
+                    tbl[m] = ((next_abs - m) as u64 * 60) | next_bits;
                 }
             }
             // Closed minutes before the first window (the part of the final gap that
             // crosses the week boundary).
             let first_start = windows[0].start as usize;
             if first_start > 0 {
-                let next_bits = (eff_len(0) as u64) << NEXT_LEN_SHIFT;
+                let next_bits = eff_len_secs(0) << NEXT_LEN_SHIFT;
                 for m in 0..first_start {
-                    tbl[m] = ((first_start - m) as u64) | next_bits;
+                    tbl[m] = ((first_start - m) as u64 * 60) | next_bits;
                 }
             }
             tbl.into_boxed_slice().try_into().unwrap()
@@ -2013,10 +1996,18 @@ impl OpenHours {
         }
     }
 
+    #[inline]
     fn parse_core(expression: &str, owned: bool) -> OpenHoursInner {
         if let Some(inner) = Self::parse_simple_whole(expression, owned) {
             return inner;
         }
+        Self::parse_core_general(expression, owned)
+    }
+
+    /// General multi-rule parser: kept out of line so the simple single-window shape
+    /// stays a small leaf path with no large stack frame or saved registers.
+    #[inline(never)]
+    fn parse_core_general(expression: &str, owned: bool) -> OpenHoursInner {
         // Apply each rule directly as union/subtraction of disjoint windows: the parse
         // cost scales with the number of rules/windows, never with MINUTES_PER_WEEK.
         let mut win_list = WindowBuf::new();
@@ -2094,13 +2085,7 @@ impl OpenHours {
                 wmeta |= FLAG_ALWAYS_OPEN;
             }
         }
-        let state = if owned {
-            STATE_OWNED
-        } else if Self::is_json_plain(expression.as_bytes()) {
-            STATE_JSON_PLAIN
-        } else {
-            0
-        };
+        let state = if owned { STATE_OWNED } else { 0 };
         OpenHoursInner {
             raw: RawStr::from_str(expression),
             windows,
@@ -2164,20 +2149,19 @@ impl OpenHours {
         }
     }
 
-    /// Builds the `Duration` for `diff_min` whole minutes minus the sub-minute remainder
-    /// `sub_seconds`/`sub_nanos` of the query instant.
+    /// Builds the `Duration` for `secs` whole seconds minus the sub-second fraction
+    /// `sub_nanos` of the query instant.
     ///
-    /// Equivalent to `Duration::nanoseconds((diff_min * 60 - sub_seconds) * 1e9 - sub_nanos)`
-    /// for `diff_min >= 1` and `0 <= sub_seconds < 60`, `0 <= sub_nanos < 1e9`, but the seconds
-    /// and nanoseconds are produced directly so no 64-bit division by `1e9` is needed.
+    /// Equivalent to `Duration::nanoseconds(secs * 1e9 - sub_nanos)` for `secs >= 1`
+    /// and `0 <= sub_nanos < 1e9`, but the seconds and nanoseconds are produced
+    /// directly so no 64-bit division by `1e9` is needed.
     #[inline(always)]
-    fn duration_minus_sub(diff_min: usize, sub_seconds: i64, sub_nanos: i64) -> Duration {
-        // Callers only pass a masked/table minute distance (`<= 16383`) and the
-        // sub-minute remainder of a chrono timestamp (`0..60`, `0..1e9`), so the
-        // resulting duration is always tiny and well inside `TimeDelta`'s range.
-        // Constructing it directly avoids chrono's range-check branches on every
-        // point query.
-        let secs = diff_min as i64 * 60 - sub_seconds;
+    fn duration_from_secs(secs: i64, sub_nanos: i64) -> Duration {
+        // Callers only pass a masked/table second distance (`<= 604800`) minus the
+        // sub-minute remainder of a chrono timestamp (`0..60`), so the resulting
+        // duration is always well inside `TimeDelta`'s range. Constructing it
+        // directly avoids chrono's range-check branches on every point query.
+        debug_assert!(secs >= 1);
         if sub_nanos == 0 {
             unsafe { Duration::new(secs, 0).unwrap_unchecked() }
         } else {
@@ -2272,13 +2256,7 @@ impl OpenHours {
         if d2 < d1 {
             d2 += 7;
         }
-        let mut mask = 0u8;
-        let mut d = d1;
-        while d <= d2 {
-            mask |= 1 << (d % 7);
-            d += 1;
-        }
-        Some((mask, start, end))
+        Some((Self::day_range_mask(d1, d2), start, end))
     }
 
     /// Applies a simple single-rule shape into the general window list.
@@ -2299,24 +2277,37 @@ impl OpenHours {
 
     /// Whole-expression fast path for a single simple rule whose merged windows fit
     /// inline. Builds the payload directly, skipping the generic parse buffers.
-    #[inline]
+    #[inline(always)]
     fn parse_simple_whole(expression: &str, owned: bool) -> Option<OpenHoursInner> {
         let (mask, start, end) = Self::parse_simple_rule_tokens(expression.as_bytes())?;
-        if mask.count_ones() as usize > INLINE_WINDOWS {
+        if POPCOUNT7[mask as usize] as usize > INLINE_WINDOWS {
             return None;
         }
         let mut data = [TimeWindow { start: 0, end: 0 }; INLINE_WINDOWS];
         let mut n = 0usize;
         let mut dm = mask;
-        while dm != 0 {
-            let day = dm.trailing_zeros() as usize;
-            dm &= dm - 1;
-            let l = (day * 1440 + start) as u16;
-            let h = (day * 1440 + end) as u16;
-            if n > 0 && data[n - 1].end == l && end == 1440 && start == 0 {
-                data[n - 1].end = h;
-            } else {
-                data[n] = TimeWindow { start: l, end: h };
+        if start == 0 && end == 1440 {
+            // Whole-day ranges merge across adjacent weekdays.
+            while dm != 0 {
+                let day = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                let l = (day * 1440) as u16;
+                let h = l + 1440;
+                if n > 0 && data[n - 1].end == l {
+                    data[n - 1].end = h;
+                } else {
+                    data[n] = TimeWindow { start: l, end: h };
+                    n += 1;
+                }
+            }
+        } else {
+            while dm != 0 {
+                let day = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                data[n] = TimeWindow {
+                    start: (day * 1440 + start) as u16,
+                    end: (day * 1440 + end) as u16,
+                };
                 n += 1;
             }
         }
@@ -2327,13 +2318,7 @@ impl OpenHours {
         let windows = Windows {
             data: WindowsData { inline: data },
         };
-        let state = if owned {
-            STATE_OWNED
-        } else if Self::is_json_plain(expression.as_bytes()) {
-            STATE_JSON_PLAIN
-        } else {
-            0
-        };
+        let state = if owned { STATE_OWNED } else { 0 };
         Some(OpenHoursInner {
             raw: RawStr::from_str(expression),
             windows,
@@ -2405,11 +2390,7 @@ impl OpenHours {
                     if d2 < d1 {
                         d2 += 7;
                     }
-                    let mut d = d1;
-                    while d <= d2 {
-                        *day_mask |= 1 << (d % 7);
-                        d += 1;
-                    }
+                    *day_mask |= Self::day_range_mask(d1, d2);
                 } else {
                     return false;
                 }
@@ -2431,18 +2412,32 @@ impl OpenHours {
         Self::parse_day_pair(trimmed[0], trimmed[1])
     }
 
+    /// Mask of weekday bits covered by the inclusive day range `d1..=d2`, where `d1`
+    /// is in `0..7` and a wrapped range has already been extended by 7 (`d2 <= 12`).
+    #[inline(always)]
+    fn day_range_mask(d1: usize, d2: usize) -> u8 {
+        let mut bits = 0u16;
+        let mut d = d1;
+        while d <= d2 {
+            bits |= 1u16 << d;
+            d += 1;
+        }
+        ((bits | (bits >> 7)) & 0x7f) as u8
+    }
+
     #[inline(always)]
     fn parse_day_pair(b0: u8, b1: u8) -> Option<usize> {
-        match (b0.to_ascii_lowercase(), b1.to_ascii_lowercase()) {
-            (b'm', b'o') => Some(0),
-            (b't', b'u') => Some(1),
-            (b'w', b'e') => Some(2),
-            (b't', b'h') => Some(3),
-            (b'f', b'r') => Some(4),
-            (b's', b'a') => Some(5),
-            (b's', b'u') => Some(6),
-            _ => None,
+        let c0 = b0 | 0x20;
+        let c1 = b1 | 0x20;
+        let i0 = c0.wrapping_sub(b'a');
+        let i1 = c1.wrapping_sub(b'a');
+        if i0 < 26 && i1 < 26 {
+            let v = DAY_PAIR[(i0 as usize) * 26 + i1 as usize];
+            if v < 7 {
+                return Some(v as usize);
+            }
         }
+        None
     }
 
     fn parse_time_intervals_fast(
