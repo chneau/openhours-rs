@@ -1175,21 +1175,18 @@ impl OpenHours {
 
     /// Parse without consulting or populating the intern cache.
     pub fn parse_uncached(expression: &str) -> Self {
-        let trimmed = Self::trim_ascii_str(expression);
-        if trimmed.is_empty() {
-            return Self::interned_static(&EMPTY_INNER);
-        }
-        if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
-            return Self::interned_static(&ALWAYS_OPEN_INNER);
-        }
-        if let Some((mask, start, end)) = Self::parse_simple_rule_tokens(trimmed.as_bytes()) {
+        // The simple single-rule shape rejects boundary whitespace by its fixed
+        // layout, so try it on the untrimmed bytes first and skip the trim scan on
+        // the common no-whitespace path. Whitespace-padded simple rules still parse
+        // through the trimmed general path below.
+        if let Some((mask, start, end)) = Self::parse_simple_rule_tokens(expression.as_bytes()) {
             if POPCOUNT7[mask as usize] as usize <= INLINE_WINDOWS {
                 let mut boxed = Box::<OwnedInner>::new_uninit();
                 unsafe {
                     let p = boxed.as_mut_ptr();
                     Self::fill_simple_whole(
                         std::ptr::addr_of_mut!((*p).inner),
-                        trimmed,
+                        expression,
                         mask,
                         start,
                         end,
@@ -1201,6 +1198,13 @@ impl OpenHours {
                     };
                 }
             }
+        }
+        let trimmed = Self::trim_ascii_str(expression);
+        if trimmed.is_empty() {
+            return Self::interned_static(&EMPTY_INNER);
+        }
+        if trimmed.len() == 4 && trimmed.eq_ignore_ascii_case("24/7") {
+            return Self::interned_static(&ALWAYS_OPEN_INNER);
         }
         Self::owned_from_inner(Self::parse_core_general(trimmed))
     }
@@ -1380,6 +1384,10 @@ impl OpenHours {
     }
 
     /// Shared bitmask probe for the public point-in-time checks.
+    ///
+    /// One-shot `parse_uncached` payloads answer their first query from the inline
+    /// window list here, avoiding an out-of-line call on that common path; later
+    /// queries build and probe the bitmask.
     #[inline(always)]
     fn is_open_week_min(&self, week_min: usize) -> bool {
         let p = self.bitmask.load(Ordering::Acquire);
@@ -1388,28 +1396,33 @@ impl OpenHours {
             let mask = 1u64 << (week_min & 63);
             return unsafe { (*p.cast::<u64>().add(word) & mask) != 0 };
         }
+        if self.is_owned() {
+            let st = self.state.load(Ordering::Relaxed);
+            if st & STATE_BITMASK_USED == 0 {
+                // Pure performance hint (the scan is always correct); a plain
+                // relaxed store avoids an atomic RMW on a one-shot query.
+                self.state.store(st | STATE_BITMASK_USED, Ordering::Relaxed);
+                // Windows are sorted and disjoint, so the first window starting
+                // after `week_min` proves no later window can contain it.
+                for w in self.windows.as_slice(self.wmeta) {
+                    let start = w.start as usize;
+                    if week_min < start {
+                        return false;
+                    }
+                    if week_min < w.end as usize {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
         self.is_open_week_min_cold(week_min)
     }
 
-    /// Cold first-query bitmask build. One-shot `parse_uncached` callers scan the
-    /// disjoint windows instead; the second query materializes the bitmask.
+    /// Cold first-query bitmask build for interned (and post-scan owned) payloads.
     #[cold]
     #[inline(never)]
     fn is_open_week_min_cold(&self, week_min: usize) -> bool {
-        if self.defer_first_table(STATE_BITMASK_USED) {
-            // Windows are sorted and disjoint, so the first window starting after
-            // `week_min` proves no later window can contain it.
-            for w in self.windows.as_slice(self.wmeta) {
-                let start = w.start as usize;
-                if week_min < start {
-                    return false;
-                }
-                if week_min < w.end as usize {
-                    return true;
-                }
-            }
-            return false;
-        }
         let bm = self.init_bitmask();
         let word = week_min >> 6;
         let mask = 1u64 << (week_min & 63);
