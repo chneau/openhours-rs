@@ -223,13 +223,16 @@ fn main() {
             format!("Mo-Fr {:02}:{:02}-{:02}:{:02}", start_h, start_m, end_h, end_m)
         })
         .collect();
+    let mut stress_open = 0u64;
     let (ms10, a10, n10) = measure(5_000, |i| {
-        std::hint::black_box(OpenHours::parse_uncached(std::hint::black_box(&stress_pool[i])));
+        let obj = OpenHours::parse_uncached(std::hint::black_box(&stress_pool[i]));
+        stress_open += std::hint::black_box(obj.is_open(std::hint::black_box(&fixed_time))) as u64;
     });
+    std::hint::black_box(stress_open);
     println!(
-        "10. Stress Test (5,000 unique objects):    {:4} ms ({:.4} ms/obj, {:.1} B/obj)",
+        "10. Stress Test (5,000 unique objects):    {:4} ms ({:.3} us/obj, {:.1} B/obj)",
         ms10.round() as u64,
-        ms10 / n10 as f64,
+        ms10 * 1000.0 / n10 as f64,
         a10 as f64 / n10 as f64
     );
     println!("========================================================");
