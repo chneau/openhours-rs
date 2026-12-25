@@ -7,7 +7,7 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 pub const MINUTES_PER_WEEK: usize = 7 * 24 * 60; // 10,080
@@ -43,16 +43,15 @@ const NEXT_START_SHIFT: u32 = SEC_FIELD_BITS;
 /// query should consider (the extended wrap-around run for the last window).
 const NEXT_LEN_SHIFT: u32 = 2 * SEC_FIELD_BITS;
 
-/// Inline key capacity of a cache entry. Together with both payload pointers and the
-/// length tag this fills exactly one 64-byte allocation, so the common case compares
-/// and returns without following a pointer into the payload or its heap string.
-const KEY_INLINE: usize = 46;
-const KEY_LONG: u16 = u16::MAX;
-/// High bit of the inline length: set when the stored expression cannot be embedded
+/// High bit of [`Interned::key_len`]: set when the stored expression cannot be embedded
 /// verbatim between JSON string quotes (it contains a quote, backslash or control byte).
-/// Lengths are `<= KEY_INLINE`, so the bit is free and keeps the flag in the same word
-/// the hit path already compares.
-const KEY_NOT_JSON: u16 = 0x8000;
+/// The low 31 bits hold the key length, so one length word serves both inline and long
+/// keys on the hit path with no sentinel branch.
+const KEY_NOT_JSON: u32 = 1 << 31;
+const KEY_LEN_MASK: u32 = !KEY_NOT_JSON;
+/// Byte offset inside an [`Interned`] allocation where the key bytes begin, immediately
+/// after the `outer`, `inner` and `key_len` header fields.
+const KEY_OFFSET: usize = std::mem::offset_of!(Interned, key_len) + std::mem::size_of::<u32>();
 
 const fn day_pair_index(a: u8, b: u8) -> usize {
     ((a - b'a') as usize) * 26 + (b - b'a') as usize
@@ -84,19 +83,25 @@ const POPCOUNT7: [u8; 128] = {
     t
 };
 
-/// Pool-owned immutable cache entry for one interned expression. The pool never removes
-/// or drops entries, so this allocation stays alive for the process lifetime and can be
-/// shared with the lock-free lookup caches; its key bytes are part of the same object,
-/// so a cache hit needs one dependent load before the full byte comparison.
+/// Pool-owned immutable cache entry for one interned expression.
+///
+/// The entry is a single manually managed allocation: the three header fields below are
+/// followed immediately by the key bytes at [`KEY_OFFSET`]. All key lengths use the same
+/// layout (no heap pointer chase for long expressions), so the lock-free lookup caches
+/// can store one thin pointer and a hit compares the key directly from this allocation.
+/// The allocation is addressed through raw pointers and the [`PoolEntry`] word box that
+/// owns it; no `&Interned` reference is ever formed for the variable-sized allocation.
 #[repr(C)]
 struct Interned {
     outer: *const OpenHours,
     inner: *const OpenHoursInner,
-    key_len: u16,
-    /// Key bytes when `key_len <= KEY_INLINE`; otherwise the first 16 bytes hold a
-    /// leaked `(ptr, len)` pair for the heap key copy.
-    key: [u8; KEY_INLINE],
+    key_len: u32,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(Interned, key_len) == 16);
+    assert!(std::mem::size_of::<Interned>() == 24);
+};
 
 // SAFETY: both pointers refer to immutable, `Send + Sync` intern-pool payloads that
 // live for the process lifetime; the key bytes are immutable after construction.
@@ -105,68 +110,76 @@ unsafe impl Sync for Interned {}
 
 impl Interned {
     #[inline(always)]
-    fn new(key: &str, outer: *const OpenHours, inner: *const OpenHoursInner) -> Self {
+    unsafe fn outer(p: *const Self) -> *const OpenHours {
+        unsafe { (*p).outer }
+    }
+
+    #[inline(always)]
+    unsafe fn inner(p: *const Self) -> *const OpenHoursInner {
+        unsafe { (*p).inner }
+    }
+
+    #[inline(always)]
+    unsafe fn key_bytes<'a>(p: *const Self) -> &'a [u8] {
+        let n = (unsafe { (*p).key_len } & KEY_LEN_MASK) as usize;
+        unsafe { std::slice::from_raw_parts((p as *const u8).add(KEY_OFFSET), n) }
+    }
+
+    /// Allocates and fills one pool-owned entry, returning its owning word buffer and
+    /// the typed pointer to the same allocation. Words (rather than bytes) keep the
+    /// header aligned and let the owning `Box` free the exact allocation.
+    fn alloc(
+        key: &str,
+        outer: *const OpenHours,
+        inner: *const OpenHoursInner,
+    ) -> (Box<[u64]>, *const Interned) {
         let bytes = key.as_bytes();
-        let mut buf = [0u8; KEY_INLINE];
-        let json_flag = if OpenHours::is_json_plain(bytes) { 0 } else { KEY_NOT_JSON };
-        let key_len = if bytes.len() <= KEY_INLINE {
-            buf[..bytes.len()].copy_from_slice(bytes);
-            bytes.len() as u16 | json_flag
-        } else {
-            let boxed: Box<[u8]> = bytes.into();
-            let raw = Box::into_raw(boxed);
-            let ptr = raw as *mut u8;
-            buf[..8].copy_from_slice(&(ptr as usize).to_ne_bytes());
-            buf[8..16].copy_from_slice(&bytes.len().to_ne_bytes());
-            KEY_LONG | json_flag
-        };
-        Interned { outer, inner, key_len, key: buf }
+        let n = bytes.len();
+        assert!(n <= KEY_LEN_MASK as usize, "opening_hours expression too long");
+        let words = (KEY_OFFSET + n + 7) / 8;
+        let mut data = vec![0u64; words].into_boxed_slice();
+        let p = data.as_mut_ptr().cast::<u8>();
+        unsafe {
+            p.cast::<*const OpenHours>().write(outer);
+            p.add(8).cast::<*const OpenHoursInner>().write(inner);
+            let json_flag = if OpenHours::is_json_plain(bytes) { 0 } else { KEY_NOT_JSON };
+            p.add(16).cast::<u32>().write(n as u32 | json_flag);
+            if n > 0 {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(KEY_OFFSET), n);
+            }
+        }
+        let entry = data.as_ptr().cast::<Interned>();
+        (data, entry)
     }
 
     /// True when the key bytes can be embedded verbatim between JSON string quotes, so a
     /// matched `from_json` payload needs no unescaping or re-validation.
     #[inline(always)]
-    fn is_json_plain(&self) -> bool {
-        self.key_len & KEY_NOT_JSON == 0
+    unsafe fn is_json_plain(p: *const Self) -> bool {
+        unsafe { (*p).key_len & KEY_NOT_JSON == 0 }
     }
 
     #[inline(always)]
-    fn key_eq(&self, target: &[u8]) -> bool {
-        let n = (self.key_len & !KEY_NOT_JSON) as usize;
-        if n != KEY_LONG as usize {
-            n == target.len() && OpenHours::bytes_eq(&self.key[..n], target)
-        } else {
-            let ptr = usize::from_ne_bytes(self.key[..8].try_into().unwrap()) as *const u8;
-            let len = usize::from_ne_bytes(self.key[8..16].try_into().unwrap());
-            if len != target.len() {
-                return false;
-            }
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-            OpenHours::bytes_eq(bytes, target)
-        }
-    }
-}
-
-impl Drop for Interned {
-    fn drop(&mut self) {
-        if self.key_len & !KEY_NOT_JSON == KEY_LONG {
-            let ptr = usize::from_ne_bytes(self.key[..8].try_into().unwrap()) as *mut u8;
-            let len = usize::from_ne_bytes(self.key[8..16].try_into().unwrap());
-            unsafe {
-                let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
-                drop(Box::from_raw(slice));
-            }
-        }
+    unsafe fn key_eq(p: *const Self, target: &[u8]) -> bool {
+        let key = unsafe { Self::key_bytes(p) };
+        key.len() == target.len() && OpenHours::bytes_eq(key, target)
     }
 }
 
 /// Pool map value: pins the immutable [`Interned`] entry while owning the strong `Arc`
 /// references that keep both payloads alive for the lifetime of the pool.
 struct PoolEntry {
-    interned: Box<Interned>,
+    interned: Box<[u64]>,
     // Strong references keeping both payloads alive for as long as the pool entry.
     _outer: Arc<OpenHours>,
     _inner: Arc<OpenHoursInner>,
+}
+
+impl PoolEntry {
+    #[inline(always)]
+    fn interned_ptr(&self) -> *const Interned {
+        self.interned.as_ptr().cast()
+    }
 }
 
 static INTERN_POOL: LazyLock<RwLock<FxHashMap<String, PoolEntry>>> =
@@ -179,6 +192,13 @@ const L2_SETS: usize = 128;
 /// Small 2-way set-associative L2 cache in front of the global pool map.
 static L2_CACHE: [AtomicPtr<Interned>; L2_SETS * 2] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; L2_SETS * 2];
+
+/// Single-entry value cache for the current calendar date's week-minute base
+/// (`weekday * 1440`). Query loops overwhelmingly hit the same date repeatedly; the
+/// packed key is `(year << 9 | ordinal) << 16 | base`, written and read as one relaxed
+/// atomic so a hit always observes a matching key/base pair. Purely a cache of a pure
+/// function, so races can only cause extra recomputation, never stale results.
+static DAY_BASE_CACHE: AtomicU64 = AtomicU64::new(0);
 
 static ALWAYS_OPEN_INNER: LazyLock<Arc<OpenHoursInner>> = LazyLock::new(|| {
     let mut bm = vec![!0u64; BITMASK_WORDS];
@@ -428,10 +448,17 @@ impl Windows {
 
     #[inline(always)]
     fn as_slice(&self, meta: u8) -> &[TimeWindow] {
-        if meta & WINDOWS_HEAP != 0 {
-            unsafe { std::slice::from_raw_parts(self.heap_ptr(), self.heap_len()) }
-        } else {
-            unsafe { &self.data.inline[..(meta & WINDOWS_COUNT_MASK) as usize] }
+        unsafe {
+            if meta & WINDOWS_HEAP != 0 {
+                std::slice::from_raw_parts(self.heap_ptr(), self.heap_len())
+            } else {
+                let len = (meta & WINDOWS_COUNT_MASK) as usize;
+                // Every inline constructor enforces this count; avoid a slice bounds
+                // check on the hot window-scan / public accessor paths.
+                debug_assert!(len <= INLINE_WINDOWS);
+                let ptr = std::ptr::addr_of!(self.data.inline).cast::<TimeWindow>();
+                std::slice::from_raw_parts(ptr, len)
+            }
         }
     }
 
@@ -949,7 +976,7 @@ impl OpenHours {
     #[inline(always)]
     pub fn parse(expression: &str) -> Arc<Self> {
         if let Some(entry) = Self::cached_entry(expression) {
-            let outer = unsafe { (*entry).outer };
+            let outer = unsafe { Interned::outer(entry) };
             return unsafe { Self::arc_from_interned(outer) };
         }
         Self::parse_slow(expression)
@@ -976,7 +1003,7 @@ impl OpenHours {
                 return Arc::clone(&ALWAYS_OPEN);
             }
             if let Some(entry) = Self::cached_entry(trimmed) {
-                let outer = unsafe { (*entry).outer };
+                let outer = unsafe { Interned::outer(entry) };
                 return unsafe { Self::arc_from_interned(outer) };
             }
         }
@@ -984,8 +1011,8 @@ impl OpenHours {
         {
             let pool = INTERN_POOL.read();
             if let Some(entry) = pool.get(trimmed) {
-                let interned = &*entry.interned as *const Interned;
-                let outer = entry.interned.outer;
+                let interned = entry.interned_ptr();
+                let outer = unsafe { Interned::outer(interned) };
                 drop(pool);
                 Self::remember(trimmed, interned);
                 return unsafe { Self::arc_from_interned(outer) };
@@ -995,8 +1022,8 @@ impl OpenHours {
         let parsed = Arc::new(Self::parse_core(trimmed, false));
         let mut pool = INTERN_POOL.write();
         if let Some(entry) = pool.get(trimmed) {
-            let interned = &*entry.interned as *const Interned;
-            let outer = entry.interned.outer;
+            let interned = entry.interned_ptr();
+            let outer = unsafe { Interned::outer(interned) };
             drop(pool);
             Self::remember(trimmed, interned);
             return unsafe { Self::arc_from_interned(outer) };
@@ -1004,7 +1031,7 @@ impl OpenHours {
         let inner_ptr = Arc::as_ptr(&parsed);
         let outer_arc = Arc::new(OpenHours::interned(inner_ptr));
         let outer_ptr = Arc::as_ptr(&outer_arc);
-        let interned = Box::new(Interned::new(trimmed, outer_ptr, inner_ptr));
+        let (interned, interned_ptr) = Interned::alloc(trimmed, outer_ptr, inner_ptr);
         pool.insert(
             trimmed.to_string(),
             PoolEntry {
@@ -1013,7 +1040,6 @@ impl OpenHours {
                 _inner: parsed,
             },
         );
-        let interned_ptr = &*pool.get(trimmed).unwrap().interned as *const Interned;
         drop(pool);
         Self::remember(trimmed, interned_ptr);
         unsafe { Self::arc_from_interned(outer_ptr) }
@@ -1025,7 +1051,7 @@ impl OpenHours {
     #[inline(always)]
     pub fn parse_owned(expression: &str) -> Self {
         if let Some(entry) = Self::cached_entry(expression) {
-            return OpenHours::interned(unsafe { (*entry).inner });
+            return OpenHours::interned(unsafe { Interned::inner(entry) });
         }
         Self::parse_owned_slow(expression)
     }
@@ -1051,15 +1077,15 @@ impl OpenHours {
             }
             if let Some(entry) = Self::cached_entry(trimmed) {
                 Self::remember(trimmed, entry);
-                return OpenHours::interned(unsafe { (*entry).inner });
+                return OpenHours::interned(unsafe { Interned::inner(entry) });
             }
         }
 
         {
             let pool = INTERN_POOL.read();
             if let Some(entry) = pool.get(trimmed) {
-                let interned = &*entry.interned as *const Interned;
-                let inner = entry.interned.inner;
+                let interned = entry.interned_ptr();
+                let inner = unsafe { Interned::inner(interned) };
                 drop(pool);
                 Self::remember(trimmed, interned);
                 return OpenHours::interned(inner);
@@ -1069,8 +1095,8 @@ impl OpenHours {
         let parsed = Arc::new(Self::parse_core(trimmed, false));
         let mut pool = INTERN_POOL.write();
         if let Some(entry) = pool.get(trimmed) {
-            let interned = &*entry.interned as *const Interned;
-            let inner = entry.interned.inner;
+            let interned = entry.interned_ptr();
+            let inner = unsafe { Interned::inner(interned) };
             drop(pool);
             Self::remember(trimmed, interned);
             return OpenHours::interned(inner);
@@ -1078,7 +1104,7 @@ impl OpenHours {
         let inner_ptr = Arc::as_ptr(&parsed);
         let outer_arc = Arc::new(OpenHours::interned(inner_ptr));
         let outer_ptr = Arc::as_ptr(&outer_arc);
-        let interned = Box::new(Interned::new(trimmed, outer_ptr, inner_ptr));
+        let (interned, interned_ptr) = Interned::alloc(trimmed, outer_ptr, inner_ptr);
         pool.insert(
             trimmed.to_string(),
             PoolEntry {
@@ -1087,7 +1113,6 @@ impl OpenHours {
                 _inner: parsed,
             },
         );
-        let interned_ptr = &*pool.get(trimmed).unwrap().interned as *const Interned;
         drop(pool);
         Self::remember(trimmed, interned_ptr);
         OpenHours::interned(inner_ptr)
@@ -1114,11 +1139,12 @@ impl OpenHours {
         let n = bytes.len();
         if n >= 2 && bytes[0] == b'"' && bytes[n - 1] == b'"' {
             let p = L1_CACHE.load(Ordering::Acquire);
-            if !p.is_null() {
-                let entry = unsafe { &*p };
-                if entry.is_json_plain() && entry.key_eq(&bytes[1..n - 1]) {
-                    return Ok(Self::interned(entry.inner));
+            if !p.is_null()
+                && unsafe {
+                    Interned::is_json_plain(p) && Interned::key_eq(p, &bytes[1..n - 1])
                 }
+            {
+                return Ok(Self::interned(unsafe { Interned::inner(p) }));
             }
         }
         Self::from_json_slow(json)
@@ -1160,11 +1186,8 @@ impl OpenHours {
     fn cached_entry(trimmed: &str) -> Option<*const Interned> {
         let target = trimmed.as_bytes();
         let p = L1_CACHE.load(Ordering::Acquire);
-        if !p.is_null() {
-            let entry = unsafe { &*p };
-            if entry.key_eq(target) {
-                return Some(p);
-            }
+        if !p.is_null() && unsafe { Interned::key_eq(p, target) } {
+            return Some(p);
         }
         Self::cached_entry_l2(target)
     }
@@ -1177,12 +1200,9 @@ impl OpenHours {
         let base = (h & (L2_SETS - 1)) * 2;
         for slot in 0..2 {
             let p = L2_CACHE[base + slot].load(Ordering::Acquire);
-            if !p.is_null() {
-                let entry = unsafe { &*p };
-                if entry.key_eq(target) {
-                    L1_CACHE.store(p, Ordering::Release);
-                    return Some(p);
-                }
+            if !p.is_null() && unsafe { Interned::key_eq(p, target) } {
+                L1_CACHE.store(p, Ordering::Release);
+                return Some(p);
             }
         }
         None
@@ -1773,37 +1793,53 @@ impl OpenHours {
         Some(from.timezone().from_utc_datetime(&new_naive))
     }
 
+    /// Week-minute base (`weekday * 1440`) for a date after 1970, reusing the previous
+    /// date's decomposition when the calendar date is unchanged. The `(year, ordinal)`
+    /// key uniquely identifies a Gregorian date for all chrono years.
+    #[inline(always)]
+    fn cached_day_base(date: chrono::NaiveDate, year: i32) -> usize {
+        let key = ((year as u64) << 9) | date.ordinal() as u64;
+        let packed = DAY_BASE_CACHE.load(Ordering::Relaxed);
+        if packed >> 16 == key {
+            return (packed & 0xffff) as usize;
+        }
+        let base = date.weekday().num_days_from_monday() as usize * 1440;
+        DAY_BASE_CACHE.store((key << 16) | base as u64, Ordering::Relaxed);
+        base
+    }
+
     /// Week-minute for `dt`; same calendar/offset rules as
     /// [`week_minute_and_sub_seconds`] without materializing the sub-minute parts.
     #[inline(always)]
     fn week_minute<Tz: TimeZone>(dt: &DateTime<Tz>) -> usize {
         let naive = dt.naive_utc();
         let date = naive.date();
-        if date.year() <= 1970 {
+        let year = date.year();
+        if year <= 1970 {
             return Self::legacy_week_minute_and_sub_seconds(dt).0;
         }
         let tod = naive.time().num_seconds_from_midnight();
-        let dow = date.weekday().num_days_from_monday() as usize;
+        let base = Self::cached_day_base(date, year);
         let offset = dt.offset().fix().local_minus_utc();
         if offset == 0 {
-            return dow * 1440 + (tod / 60) as usize;
+            return base + (tod / 60) as usize;
         }
         let mut local_tod = tod as i64 + offset as i64;
-        let mut dow = dow as i64;
+        let mut base = base as i64;
         if local_tod < 0 {
             local_tod += 86_400;
-            dow -= 1;
-            if dow < 0 {
-                dow += 7;
+            base -= 1440;
+            if base < 0 {
+                base += MINUTES_PER_WEEK as i64;
             }
         } else if local_tod >= 86_400 {
             local_tod -= 86_400;
-            dow += 1;
-            if dow >= 7 {
-                dow -= 7;
+            base += 1440;
+            if base >= MINUTES_PER_WEEK as i64 {
+                base -= MINUTES_PER_WEEK as i64;
             }
         }
-        dow as usize * 1440 + (local_tod / 60) as usize
+        base as usize + (local_tod / 60) as usize
     }
 
     /// Week-minute plus sub-minute seconds for `dt`, using its local weekday and
@@ -1813,41 +1849,42 @@ impl OpenHours {
     fn week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64, i64) {
         let naive = dt.naive_utc();
         let date = naive.date();
-        if date.year() <= 1970 {
+        let year = date.year();
+        if year <= 1970 {
             return Self::legacy_week_minute_and_sub_seconds(dt);
         }
         let time = naive.time();
         let offset = dt.offset().fix().local_minus_utc();
         let tod = time.num_seconds_from_midnight();
         let nanosecond = time.nanosecond();
-        let dow = date.weekday().num_days_from_monday();
+        let base = Self::cached_day_base(date, year);
         // Zero-offset zones (UTC and any fixed zero offset) are the overwhelmingly common
         // case: skip the day-wrap fixups and use unsigned division for the minute split.
         if offset == 0 {
             let mins = tod / 60;
             return (
-                dow as usize * 1440 + mins as usize,
+                base + mins as usize,
                 (tod - mins * 60) as i64,
                 nanosecond as i64,
             );
         }
         let mut local_tod = tod as i64 + offset as i64;
-        let mut dow = dow as i64;
+        let mut base = base as i64;
         if local_tod < 0 {
             local_tod += 86_400;
-            dow -= 1;
-            if dow < 0 {
-                dow += 7;
+            base -= 1440;
+            if base < 0 {
+                base += MINUTES_PER_WEEK as i64;
             }
         } else if local_tod >= 86_400 {
             local_tod -= 86_400;
-            dow += 1;
-            if dow >= 7 {
-                dow -= 7;
+            base += 1440;
+            if base >= MINUTES_PER_WEEK as i64 {
+                base -= MINUTES_PER_WEEK as i64;
             }
         }
         let mins = (local_tod / 60) as usize;
-        let week_min = dow as usize * 1440 + mins;
+        let week_min = base as usize + mins;
         let sub_seconds = local_tod - mins as i64 * 60;
         (week_min, sub_seconds, nanosecond as i64)
     }
@@ -2725,6 +2762,58 @@ mod tests {
         let (is_open_next, next_date) = oh.next_date(&(start + Duration::hours(10)));
         assert!(is_open_next);
         assert_eq!(next_date, start + Duration::hours(18));
+    }
+
+    #[test]
+    fn test_interned_key_encoding() {
+        let long = "Mo-Fr 08:00-12:00, 13:00-17:00; Sa,Su 10:00-14:00; PH off";
+        let (_data, entry) = Interned::alloc(long, std::ptr::null(), std::ptr::null());
+        unsafe {
+            assert!(Interned::key_eq(entry, long.as_bytes()));
+            assert!(!Interned::key_eq(entry, b"Mo-Fr 08:00-12:00"));
+            assert!(Interned::is_json_plain(entry));
+        }
+
+        let inline = "Mo-Fr 08:00-12:00";
+        let (_data, entry) = Interned::alloc(inline, std::ptr::null(), std::ptr::null());
+        unsafe {
+            assert!(Interned::key_eq(entry, inline.as_bytes()));
+            assert!(!Interned::key_eq(entry, b"Mo-Fr 08:00-13:00"));
+            assert!(Interned::is_json_plain(entry));
+        }
+    }
+
+    #[test]
+    fn test_cached_day_base_transitions() {
+        let dates = [
+            (1971, 1, 1),
+            (1971, 1, 2),
+            (2000, 2, 29),
+            (2000, 3, 1),
+            (2024, 12, 31),
+            (2025, 1, 1),
+            (2026, 5, 18),
+            (2026, 5, 19),
+        ];
+        for (y, m, d) in dates {
+            let date = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+            let expected = date.weekday().num_days_from_monday() as usize * 1440;
+            assert_eq!(OpenHours::cached_day_base(date, date.year()), expected);
+            assert_eq!(OpenHours::cached_day_base(date, date.year()), expected);
+        }
+    }
+
+    #[test]
+    fn test_long_expression_cache_roundtrip() {
+        let long = "Mo-Fr 08:00-12:00, 13:00-17:00; Sa,Su 10:00-14:00; PH off";
+        let parsed = OpenHours::parse(long);
+        assert_eq!(parsed.raw(), long);
+        let owned = OpenHours::parse_owned(long);
+        assert_eq!(*parsed, owned);
+        let json = format!("\"{}\"", long);
+        let decoded = OpenHours::from_json(&json).unwrap();
+        assert_eq!(*parsed, decoded);
+        assert_eq!(decoded.raw(), long);
     }
 
     #[test]
