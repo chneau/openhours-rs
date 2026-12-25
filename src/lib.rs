@@ -1619,7 +1619,7 @@ impl OpenHours {
                 ((e >> NEXT_LEN_SHIFT) & SEC_MASK) as i64,
             )
         };
-        if next_len_secs >= req_secs {
+        if next_len_secs > req_secs || (next_len_secs == req_secs && req_sub == 0) {
             return Some((wait_secs, sub_seconds, sub_nanos));
         }
 
@@ -1632,7 +1632,7 @@ impl OpenHours {
                 / 60) as usize;
             candidate = Self::wrap_add(candidate, step);
             let len_secs = (unsafe { *succ.get_unchecked(candidate) } & SEC_MASK) as i64;
-            if len_secs >= req_secs {
+            if len_secs > req_secs || (len_secs == req_secs && req_sub == 0) {
                 let total = candidate - t
                     + (MINUTES_PER_WEEK
                         & 0usize.wrapping_sub((candidate <= t) as usize));
@@ -1672,7 +1672,7 @@ impl OpenHours {
         let n = w.len();
         let week = MINUTES_PER_WEEK;
         let wrap = n >= 2 && w[n - 1].end as usize == week && w[0].start == 0;
-        let req_minutes = ((req_secs + 59) / 60) as usize;
+        let req_minutes = ((req_secs + 59 + i64::from(req_sub > 0)) / 60) as usize;
         let eff_end = |i: usize| -> usize {
             if wrap && i == n - 1 {
                 week + w[0].end as usize
