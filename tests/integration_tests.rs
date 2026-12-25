@@ -485,6 +485,7 @@ fn test_per_minute_tables_match_reference_search() {
         "Mo-Su 08:00-16:00",
         "Sa-Su 10:00-02:00",
         "Mo-Tu,Th,Fr 06:00-22:00",
+        "Mo 08:00-12:00",
         "24/7",
     ];
     // (sub_seconds, sub_nanos) query instants within each minute.
@@ -493,6 +494,7 @@ fn test_per_minute_tables_match_reference_search() {
         Duration::nanoseconds(1),
         Duration::minutes(90),
         Duration::hours(4),
+        Duration::hours(6),
         Duration::weeks(1),
     ];
 
