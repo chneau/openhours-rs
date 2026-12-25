@@ -1828,9 +1828,17 @@ impl OpenHours {
         // `base_secs` is a positive wait of at most one week, so `tod + base_secs`
         // stays positive and fits in `u32`.
         let secs = time.num_seconds_from_midnight() + base_secs as u32;
+        let date = naive.date();
+        if secs < 86_400 {
+            // The wait lands before midnight, so no day carry or date arithmetic
+            // is needed; most schedule lookups stay on the source date.
+            let new_time =
+                unsafe { NaiveTime::from_num_seconds_from_midnight_opt(secs, 0).unwrap_unchecked() };
+            let new_naive = NaiveDateTime::new(date, new_time);
+            return Some(from.timezone().from_utc_datetime(&new_naive));
+        }
         let carry = secs / 86_400;
         let tod = secs - carry * 86_400;
-        let date = naive.date();
         let new_date = match carry {
             0 => date,
             1 => date.succ_opt()?,
