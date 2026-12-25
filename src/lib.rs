@@ -1957,9 +1957,10 @@ impl OpenHours {
     #[cold]
     #[inline(never)]
     fn legacy_week_minute_and_sub_seconds<Tz: TimeZone>(dt: &DateTime<Tz>) -> (usize, i64, i64) {
-        let local_secs = (dt.timestamp() + dt.offset().fix().local_minus_utc() as i64) as u64;
-        let week_min = ((local_secs / 60 + 4320) % (MINUTES_PER_WEEK as u64)) as usize;
-        let sub_seconds = (local_secs % 60) as i64;
+        let local_secs = dt.timestamp() + dt.offset().fix().local_minus_utc() as i64;
+        let minutes = local_secs.div_euclid(60);
+        let week_min = (minutes + 4320).rem_euclid(MINUTES_PER_WEEK as i64) as usize;
+        let sub_seconds = local_secs.rem_euclid(60);
         (week_min, sub_seconds, dt.timestamp_subsec_nanos() as i64)
     }
 
@@ -2639,7 +2640,7 @@ impl OpenHours {
         let colon_idx = trimmed.iter().position(|&b| b == b':')?;
         let h = Self::parse_u32_fast(&trimmed[..colon_idx])? as usize;
         let m = Self::parse_u32_fast(&trimmed[colon_idx + 1..])? as usize;
-        if h <= 24 && m < 60 {
+        if h < 24 || (h == 24 && m == 0) {
             Some(h * 60 + m)
         } else {
             None
@@ -2664,7 +2665,7 @@ impl OpenHours {
         }
         let h = (h1 * 10 + h2) as usize;
         let m = (m1 * 10 + m2) as usize;
-        if h <= 24 && m < 60 {
+        if h < 24 || (h == 24 && m == 0) {
             Some(h * 60 + m)
         } else {
             None
