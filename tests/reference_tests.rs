@@ -127,9 +127,8 @@ fn reference_time_intervals_24x7_off() {
         ("2012-10-01 00:00", "2012-10-01 15:00"),
         ("2012-10-01 16:00", "2012-10-08 00:00"),
     ];
-    // NOTE: "24/7" and "open" are only recognized as a standalone expression in
-    // this implementation, so the "24/7; Mo 15:00-16:00 off" and
-    // "open; Mo 15:00-16:00 off" reference variants are not ported here.
+    run("Time intervals 24/7 off", "24/7; Mo 15:00-16:00 off", "2012-10-01 0:00", "2012-10-08 0:00", &off24);
+    run("Time intervals 24/7 off", "open; Mo 15:00-16:00 off", "2012-10-01 0:00", "2012-10-08 0:00", &off24);
     run("Time intervals 24/7 off", "00:00-24:00; Mo 15:00-16:00 off", "2012-10-01 0:00", "2012-10-08 0:00", &off24);
 }
 
@@ -158,7 +157,7 @@ fn reference_overnight() {
     run("overnight", "22:00-02:00", "2012-10-01 0:00", "2012-10-08 0:00", &ov);
     let we = [("2012-10-03 22:00", "2012-10-04 02:00")];
     run("overnight weekday", "We 22:00-02:00", "2012-10-01 0:00", "2012-10-08 0:00", &we);
-    // NOTE: the no-space form "We22:00-02:00" is not parsed by this implementation.
+    run("overnight weekday", "We22:00-02:00", "2012-10-01 0:00", "2012-10-08 0:00", &we);
 }
 
 #[test]
@@ -194,9 +193,9 @@ fn reference_full_range() {
     run("Full range", "Sa-Fr 00:00-24:00", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
     run("Full range", "Su-Sa 00:00-24:00", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
     run("Full range", "24/7", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
-    // NOTE (reference variants not ported here): "open" is not recognized,
-    // and "24/7" is only recognized standalone, so "open", "24/7; 24/7" and
-    // "12:00-13:00; 24/7" are excluded.
+    run("Full range", "24/7; 24/7", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
+    run("Full range", "open", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
+    run("Full range", "12:00-13:00; 24/7", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
     run("Full range", "00:00-24:00,12:00-13:00", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
     run("Full range", "Mo-Fr,Sa,Su", "2025-10-01 0:00", "2025-10-08 0:00", &fr);
     run(
@@ -215,8 +214,7 @@ fn reference_24x7_alias() {
         ("2012-10-03 00:00", "2012-10-04 00:00"),
     ];
     run("24/7 alias", "Mo,We 00:00-24:00", "2012-10-01 0:00", "2012-10-08 0:00", &ali);
-    // NOTE: this implementation does not treat trailing "open" / "24/7" tokens
-    // as all-day aliases, so the "Mo,We 24/7" and "Mo,We open" reference
-    // variants are not ported here.
+    run("24/7 alias", "Mo,We 24/7", "2012-10-01 0:00", "2012-10-08 0:00", &ali);
+    run("24/7 alias", "Mo,We open", "2012-10-01 0:00", "2012-10-08 0:00", &ali);
     run("24/7 alias", "Mo,We", "2012-10-01 0:00", "2012-10-08 0:00", &ali);
 }

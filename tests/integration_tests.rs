@@ -192,6 +192,27 @@ fn test_get_time_to_open_table_driven() {
 }
 
 #[test]
+fn test_zero_wait_results_are_independent() {
+    let now = monday_midnight() + Duration::hours(10);
+    let always = OpenHours::parse("24/7");
+    let weekdays = OpenHours::parse("Mo-Fr 09:00-17:00");
+    let wait = always.get_time_to_open(&now);
+    let slot = weekdays.get_time_to_open_for_duration(&now, Duration::hours(1));
+    assert_eq!(wait, Some(Duration::zero()));
+    assert_eq!(slot, Some(Duration::zero()));
+
+    // Mutating one caller-owned result must not affect other schedules or calls.
+    let adjusted = wait.map(|d| d + Duration::minutes(1));
+    assert_eq!(adjusted, Some(Duration::minutes(1)));
+    assert_eq!(slot, Some(Duration::zero()));
+    assert_eq!(
+        weekdays.get_time_to_open_for_duration(&now, Duration::hours(1)),
+        Some(Duration::zero())
+    );
+    assert_eq!(always.get_time_to_open(&now), Some(Duration::zero()));
+}
+
+#[test]
 fn test_get_time_to_open_for_duration_and_when() {
     let base = monday_midnight();
     let oh = OpenHours::parse("Mo-Fr 08:00-12:00, 13:00-17:00; Sa 08:00-12:00");

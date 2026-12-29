@@ -2510,6 +2510,13 @@ impl OpenHours {
                 *is_off = true;
                 continue;
             }
+            if token.eq_ignore_ascii_case(b"open") || token == b"24/7" {
+                if *num_intervals < 16 {
+                    intervals[*num_intervals] = (0, 1440);
+                    *num_intervals += 1;
+                }
+                continue;
+            }
 
             let first_char = token[0];
             if first_char.is_ascii_digit() || first_char == b'+' {
@@ -2517,6 +2524,18 @@ impl OpenHours {
                     return false;
                 }
             } else if first_char.is_ascii_alphabetic() {
+                // Accept the compact `We22:00-02:00` day+time form by splitting
+                // at the first digit when the prefix is a valid weekday token.
+                if let Some(split) = token.iter().position(|b| b.is_ascii_digit()) {
+                    if split > 0
+                        && Self::parse_days_fast(&token[..split], day_mask)
+                    {
+                        if !Self::parse_time_intervals_fast(&token[split..], intervals, num_intervals) {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
                 if !Self::parse_days_fast(token, day_mask) {
                     return false;
                 }
