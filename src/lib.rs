@@ -1538,6 +1538,9 @@ impl OpenHours {
         if flags == FLAG_EMPTY {
             return None;
         }
+        if flags == FLAG_ALWAYS_OPEN {
+            return Some((0, 0, 0));
+        }
         let req_secs = required.num_seconds();
         let req_sub = required.subsec_nanos() as i64;
         let week_secs = (MINUTES_PER_WEEK * 60) as i64;
@@ -1563,10 +1566,6 @@ impl OpenHours {
                     _ => return Some((0, 0, 0)),
                 }
             }
-        }
-
-        if flags == FLAG_ALWAYS_OPEN {
-            return Some((0, 0, 0));
         }
 
         let (t, sub_seconds, sub_nanos) = Self::week_minute_and_sub_seconds(from);

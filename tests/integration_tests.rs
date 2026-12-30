@@ -231,6 +231,28 @@ fn test_get_time_to_open_for_duration_and_when() {
         oh.get_time_to_open_for_duration(&base, Duration::days(8)),
         None
     );
+
+    // 24/7 has no closing transition, so durations over a week still fit.
+    let always = OpenHours::parse("24/7");
+    for duration in [Duration::weeks(1), Duration::days(8)] {
+        assert_eq!(
+            always.get_time_to_open_for_duration(&base, duration),
+            Some(Duration::zero())
+        );
+        assert_eq!(always.when(&base, duration), Some(base));
+    }
+    assert_eq!(
+        OpenHours::parse("Mo-Su 00:00-24:00").get_time_to_open_for_duration(&base, Duration::days(8)),
+        Some(Duration::zero())
+    );
+    assert_eq!(
+        OpenHours::parse("").get_time_to_open_for_duration(&base, Duration::days(8)),
+        None
+    );
+    assert_eq!(
+        OpenHours::parse("24/7 closed").get_time_to_open_for_duration(&base, Duration::days(8)),
+        None
+    );
 }
 
 #[test]
