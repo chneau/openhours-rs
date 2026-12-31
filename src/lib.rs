@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -877,6 +878,70 @@ struct OwnedInner {
     refs: AtomicUsize,
 }
 
+/// Per-thread freelist for one-shot `OwnedInner` allocations. Mirrors the C/C++
+/// pools and Zig's uncached-entry freelist so repeated un-cached parse/drop
+/// cycles do not issue a malloc/free pair per object. Bounded, and freed on
+/// thread exit.
+const OWNED_POOL_MAX: usize = 32;
+struct OwnedPool(Vec<*mut OwnedInner>);
+impl Drop for OwnedPool {
+    fn drop(&mut self) {
+        for p in self.0.drain(..) {
+            unsafe { free_owned_slot(p) };
+        }
+    }
+}
+thread_local! {
+    static OWNED_POOL: UnsafeCell<OwnedPool> =
+        const { UnsafeCell::new(OwnedPool(Vec::new())) };
+}
+
+#[inline(always)]
+unsafe fn free_owned_slot(p: *mut OwnedInner) {
+    unsafe {
+        drop(Box::from_raw(
+            p as *mut std::mem::MaybeUninit<OwnedInner>,
+        ));
+    }
+}
+
+/// Takes a fresh slot (possibly recycled) with its previous `inner` already
+/// dropped and its memory otherwise uninitialized.
+#[inline(always)]
+unsafe fn take_owned_slot() -> *mut OwnedInner {
+    let recycled = OWNED_POOL
+        .try_with(|pool| unsafe { (*pool.get()).0.pop() })
+        .ok()
+        .flatten();
+    match recycled {
+        Some(p) => p,
+        None => Box::into_raw(Box::<OwnedInner>::new_uninit()) as *mut OwnedInner,
+    }
+}
+
+/// Drops the payload and returns the storage to the thread-local freelist (or
+/// frees it once the freelist is full / unavailable).
+#[inline(always)]
+unsafe fn release_owned_slot(p: *mut OwnedInner) {
+    unsafe {
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!((*p).inner));
+    }
+    let kept = OWNED_POOL
+        .try_with(|pool| {
+            let v = unsafe { &mut (*pool.get()).0 };
+            if v.len() < OWNED_POOL_MAX {
+                v.push(p);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !kept {
+        unsafe { free_owned_slot(p) };
+    }
+}
+
 // SAFETY: `OpenHoursInner` is immutable after construction (the lazy tables are
 // synchronized with atomics). Interned handles point at pool/static payloads that live
 // forever; owned handles hold an atomic refcount wrapping the payload.
@@ -892,12 +957,13 @@ impl OpenHours {
 
     #[inline(always)]
     fn owned_from_inner(inner: OpenHoursInner) -> Self {
-        let raw = Box::into_raw(Box::new(OwnedInner {
-            inner,
-            refs: AtomicUsize::new(1),
-        }));
-        OpenHours {
-            inner: (raw as usize | OWNED_TAG) as *const OpenHoursInner,
+        unsafe {
+            let p = take_owned_slot();
+            std::ptr::write(std::ptr::addr_of_mut!((*p).inner), inner);
+            std::ptr::write(std::ptr::addr_of_mut!((*p).refs), AtomicUsize::new(1));
+            OpenHours {
+                inner: (p as usize | OWNED_TAG) as *const OpenHoursInner,
+            }
         }
     }
 
@@ -945,9 +1011,9 @@ impl Drop for OpenHours {
                 // read of 1 means no clone can race; Acquire also synchronizes
                 // with prior droppers' Release decrements before freeing.
                 if (*p).refs.load(Ordering::Acquire) == 1 {
-                    drop(Box::from_raw(p));
+                    release_owned_slot(p);
                 } else if (*p).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    drop(Box::from_raw(p));
+                    release_owned_slot(p);
                 }
             }
         }
@@ -1191,9 +1257,8 @@ impl OpenHours {
         // through the trimmed general path below.
         if let Some((mask, start, end)) = Self::parse_simple_rule_tokens(expression.as_bytes()) {
             if POPCOUNT7[mask as usize] as usize <= INLINE_WINDOWS {
-                let mut boxed = Box::<OwnedInner>::new_uninit();
                 unsafe {
-                    let p = boxed.as_mut_ptr();
+                    let p = take_owned_slot();
                     Self::fill_simple_whole(
                         std::ptr::addr_of_mut!((*p).inner),
                         expression,
@@ -1202,9 +1267,8 @@ impl OpenHours {
                         end,
                     );
                     std::ptr::write(std::ptr::addr_of_mut!((*p).refs), AtomicUsize::new(1));
-                    let raw = Box::into_raw(boxed.assume_init());
                     return OpenHours {
-                        inner: (raw as usize | OWNED_TAG) as *const OpenHoursInner,
+                        inner: (p as usize | OWNED_TAG) as *const OpenHoursInner,
                     };
                 }
             }
