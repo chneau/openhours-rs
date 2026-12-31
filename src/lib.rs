@@ -1156,7 +1156,16 @@ impl OpenHours {
             let p = L1_CACHE.load(Ordering::Acquire);
             if !p.is_null()
                 && unsafe {
-                    Interned::is_json_plain(p) && Interned::key_eq(p, &bytes[1..n - 1])
+                    let key_len = (*p).key_len;
+                    key_len & KEY_NOT_JSON == 0
+                        && (key_len & KEY_LEN_MASK) as usize == n - 2
+                        && {
+                            let key = std::slice::from_raw_parts(
+                                (p as *const u8).add(KEY_OFFSET),
+                                n - 2,
+                            );
+                            OpenHours::bytes_eq(key, &bytes[1..n - 1])
+                        }
                 }
             {
                 return Ok(Self::interned(unsafe { Interned::inner(p) }));
@@ -1295,6 +1304,21 @@ impl OpenHours {
         }
         let (ap, bp) = (a.as_ptr(), b.as_ptr());
         unsafe {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if (32..=64).contains(&n) {
+                use core::arch::x86_64::{
+                    __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256,
+                    _mm256_xor_si256,
+                };
+                let diff = unsafe {
+                    let a0 = _mm256_loadu_si256(ap as *const __m256i);
+                    let b0 = _mm256_loadu_si256(bp as *const __m256i);
+                    let a1 = _mm256_loadu_si256(ap.add(n - 32) as *const __m256i);
+                    let b1 = _mm256_loadu_si256(bp.add(n - 32) as *const __m256i);
+                    _mm256_or_si256(_mm256_xor_si256(a0, b0), _mm256_xor_si256(a1, b1))
+                };
+                return unsafe { _mm256_testz_si256(diff, diff) != 0 };
+            }
             if n >= 16 {
                 if Self::load_u128(ap) != Self::load_u128(bp) {
                     return false;
